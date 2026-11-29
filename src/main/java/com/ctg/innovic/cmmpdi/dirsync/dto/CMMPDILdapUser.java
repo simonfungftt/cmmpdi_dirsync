@@ -10,6 +10,7 @@ import org.springframework.ldap.odm.annotations.Transient;
 
 import javax.naming.ldap.LdapName;
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
@@ -33,6 +34,8 @@ public final class CMMPDILdapUser {
                     .toFormatter();
 
     // --- Identity & Core Info ---
+    private static final DateTimeFormatter LDAP_GENERALIZED_TIME_FORMATTER =
+            DateTimeFormatter.ofPattern("yyyyMMddHHmmss.0'Z'").withZone(ZoneOffset.UTC);
 
     @Id
     @JsonIgnore
@@ -113,10 +116,10 @@ public final class CMMPDILdapUser {
     @Attribute(name = "extensionAttribute7")
     private String extensionAttribute7;
 
-    @Attribute(name = "whenCreated", readonly = true)
+    @Attribute(name = "whenCreated")
     private String whenCreated;
 
-    @Attribute(name = "whenChanged", readonly = true)
+    @Attribute(name = "whenChanged")
     private String whenChanged;
 
     @Transient
@@ -152,6 +155,18 @@ public final class CMMPDILdapUser {
         } catch (Exception e) {
             return Instant.now();
         }
+    }
+
+    public void setWhenCreated(Instant whenCreated) {
+        this.whenCreated = formatLdapTimestamp(whenCreated);
+    }
+
+    public void setWhenChanged(Instant whenChanged) {
+        this.whenChanged = formatLdapTimestamp(whenChanged);
+    }
+
+    private static String formatLdapTimestamp(Instant instant) {
+        return instant != null ? LDAP_GENERALIZED_TIME_FORMATTER.format(instant) : null;
     }
 
     // --- Getters & Setters ---

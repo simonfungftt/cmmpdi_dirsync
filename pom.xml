@@ -37,6 +37,21 @@
 		<sonar.host.url>https://sonarcloud.io</sonar.host.url>
 		<!-- Optional: keep if skipping JRE provisioning fixed your Windows cache error -->
 		<sonar.scanner.skipJreProvisioning>true</sonar.scanner.skipJreProvisioning>
+		<!-- Point Sonar to the JaCoCo XML report -->
+		<sonar.coverage.jacoco.xmlReportPaths>${project.build.directory}/site/jacoco/jacoco.xml</sonar.coverage.jacoco.xmlReportPaths>
+
+		<!-- Exclude boilerplate that shouldn't require unit tests -->
+		<sonar.coverage.exclusions>
+			**/dto/**,
+			**/config/**,
+			**/utils/Constants.java,
+			**/DirsyncApplication.java
+		</sonar.coverage.exclusions>
+
+		<!-- Exclude DTOs/entities from copy-paste duplication checks -->
+		<sonar.cpd.exclusions>
+			**/dto/**
+		</sonar.cpd.exclusions>
 	</properties>
 	<dependencies>
 		<dependency>
@@ -120,6 +135,26 @@
 		<finalName>${project.artifactId}-${project.version}-${maven.build.timestamp}</finalName>
 		-->
 		<plugins>
+			<plugin>
+				<groupId>org.jacoco</groupId>
+				<artifactId>jacoco-maven-plugin</artifactId>
+				<version>0.8.12</version>
+				<executions>
+					<execution>
+						<id>prepare-agent</id>
+						<goals>
+							<goal>prepare-agent</goal>
+						</goals>
+					</execution>
+					<execution>
+						<id>report</id>
+						<phase>test</phase>
+						<goals>
+							<goal>report</goal>
+						</goals>
+					</execution>
+				</executions>
+			</plugin>
 			<plugin>
 				<groupId>com.github.ulisesbocchio</groupId>
 				<artifactId>jasypt-maven-plugin</artifactId>

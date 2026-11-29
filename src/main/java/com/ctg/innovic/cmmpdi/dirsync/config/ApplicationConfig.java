@@ -27,6 +27,9 @@ public class ApplicationConfig {
 
     private static final Logger logger = LogManager.getLogger(ApplicationConfig.class);
 
+    @Value("${ldap.timeout:600000}")
+    private String ldapTimeout;
+
     @Value("${ldap.userDN}")
     private String userDN;
 
@@ -48,10 +51,10 @@ public class ApplicationConfig {
     private Map<String, Object> buildBaseEnv() {
         Map<String, Object> env = new HashMap<>();
         env.put("java.naming.ldap.version", "3");
-        env.put("com.sun.jndi.ldap.connect.timeout", "5000");
-        env.put("com.sun.jndi.ldap.read.timeout", "15000");
+        env.put("com.sun.jndi.ldap.connect.timeout", ldapTimeout);
+        env.put("com.sun.jndi.ldap.read.timeout", ldapTimeout);
         env.put("java.naming.ldap.attributes.binary",
-                "gCert userCert userCert17 userCert18  userCertificate userSMIMECertificate");
+                "gCert userCert userCert17 userCert18 userCertificate userSMIMECertificate");
 
         return env;
     }

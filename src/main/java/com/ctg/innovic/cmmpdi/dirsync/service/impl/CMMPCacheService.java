@@ -42,11 +42,11 @@ public class CMMPCacheService {
 
         for ( CMMPExchangeLdapGroup _group : _groups ) {
             if ( _group.getDn() != null ) {
-                String _dn = StringUtils.trimToNull(_group.getDistinguishedName()).toLowerCase(Locale.ROOT);
-                String _smtp = StringUtils.trimToNull(_group.getMail()).toLowerCase(Locale.ROOT);
+                String _dn = StringUtils.trimToNull(_group.getDistinguishedName());
+                String _smtp = StringUtils.trimToNull(_group.getMail());
 
                 if ( _dn != null && _smtp != null ) {
-                    this.addCache(_dn, _smtp);
+                    this.addCache(_dn.toLowerCase(Locale.ROOT), _smtp.toLowerCase(Locale.ROOT));
                 }
             }
         }
@@ -57,11 +57,11 @@ public class CMMPCacheService {
 
         for ( CMMPExchangeLdapUser _user : _users ) {
             if ( _user.getDn() != null ) {
-                String _dn = StringUtils.trimToNull(_user.getDistinguishedName()).toLowerCase(Locale.ROOT);
-                String _smtp = StringUtils.trimToNull(_user.getMail()).toLowerCase(Locale.ROOT);
+                String _dn = StringUtils.trimToNull(_user.getDistinguishedName());
+                String _smtp = StringUtils.trimToNull(_user.getMail());
 
                 if ( _dn != null && _smtp != null ) {
-                    this.addCache(_dn, _smtp);
+                    this.addCache(_dn.toLowerCase(Locale.ROOT), _smtp.toLowerCase(Locale.ROOT));
                 }
             }
         }
@@ -69,7 +69,7 @@ public class CMMPCacheService {
 
         if ( logger.isDebugEnabled() ) {
             for ( String _dn : cmmpDN2SmtpMap.keySet() ) {
-                logger.debug("dn="+_dn+ ", smtp=" + cmmpDN2SmtpMap.get(_dn));
+                //logger.debug("dn="+_dn+ ", smtp=" + cmmpDN2SmtpMap.get(_dn));
             }
         }
     }
@@ -79,7 +79,7 @@ public class CMMPCacheService {
     }
 
     public String lookupSmtpByCMMPDN(@NotNull String dn) {
-        return this.cmmpDN2SmtpMap.get(dn);
+        return this.cmmpDN2SmtpMap.get(dn.toLowerCase(Locale.ROOT));
     }
 
     public void addUserCache(@NotNull CMMPExchangeLdapUser user) {

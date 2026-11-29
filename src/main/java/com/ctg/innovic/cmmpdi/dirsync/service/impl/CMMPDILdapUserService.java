@@ -35,6 +35,7 @@ import javax.naming.ldap.Rdn;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Paths;
+import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
@@ -67,14 +68,10 @@ public class CMMPDILdapUserService {
 
     public CMMPDILdapUserService(
             @Value("${execution.dryrun:false}") boolean executionDryrun,
-            //@Value("${cmmpdi.bdo.baseOU}") String cmmpdiBDOBaseOU,
-            //@Value("${cmmpdi.wgd.baseOU}") String cmmpdiWGDBaseOU,
             @Qualifier("cmmpdiLdapTemplate") LdapTemplate ldapTemplate,
             CMMPDILdapCacheService cacheService,
             CMMPDILdapQueryService cmmpdiLdapQueryService) {
         this.executionDryrun = executionDryrun;
-        //this.cmmpdiBDOBaseOU = cmmpdiBDOBaseOU;
-        //this.cmmpdiWGDBaseOU = cmmpdiWGDBaseOU;
         this.ldapTemplate = ldapTemplate;
         this.cmmpdiLdapCacheService = cacheService;
         this.cmmpdiLdapQueryService = cmmpdiLdapQueryService;
@@ -171,6 +168,8 @@ public class CMMPDILdapUserService {
         DirContextAdapter context = buildBaseUserContext(dn, cn, user);
         context.setAttributeValue(Constants.LdapField.DISTINGUISHED_NAME, user.getDistinguishedName());
         context.setAttributeValue(Constants.LdapField.EXTENSION_ATTRIBUTE_7, user.getExtensionAttribute7());
+        context.setAttributeValue(Constants.LdapField.WHEN_CREATED, LDAP_TIMESTAMP_FORMAT.format(user.getWhenCreatedInstant()));
+        context.setAttributeValue(Constants.LdapField.WHEN_CHANGED, LDAP_TIMESTAMP_FORMAT.format(user.getWhenChangedInstant()));
 
         return bindAndCacheUser(context, user.getEmail(), false);
     }
@@ -423,6 +422,10 @@ public class CMMPDILdapUserService {
             logger.info("No difference is detected for user object '{}'", exchangeUser.getMail());
             return;
         }
+        else {
+            mods.add(new ModificationItem(DirContext.REPLACE_ATTRIBUTE,
+                    new BasicAttribute(Constants.LdapField.WHEN_CHANGED, LDAP_TIMESTAMP_FORMAT.format(Instant.now()))));
+        }
 
         mods.forEach(mod -> logger.info(dn + mod.toString()));
         if (!executionDryrun) {
@@ -455,6 +458,10 @@ public class CMMPDILdapUserService {
         target.setTelephoneNumber(src.getTelephoneNumber());
         target.setPhysicalDeliveryOfficeName(src.getPhysicalDeliveryOfficeName());
         target.setTitle(src.getTitle());
+        target.setHideFromAddressLists(src.getMsExchHideFromAddressLists());
+
+        target.setWhenChanged( Instant.now() );
+        target.setWhenCreated( Instant.now() );
 
         if (src.getProxyAddresses() != null && src.getProxyAddresses().length > 0) {
             String _buffer = String.join(",", src.getProxyAddresses());

@@ -32,12 +32,18 @@ import javax.naming.directory.DirContext;
 import javax.naming.directory.ModificationItem;
 import javax.naming.ldap.LdapName;
 import javax.naming.ldap.Rdn;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.util.*;
 
 @Service
 public class CMMPDILdapGroupService {
 
     private static Logger logger = LogManager.getLogger(CMMPDILdapGroupService.class);
+
+    private static final DateTimeFormatter LDAP_TIMESTAMP_FORMAT =
+            DateTimeFormatter.ofPattern("yyyyMMddHHmmss.S'Z'").withZone(ZoneOffset.UTC);
 
     private final CMMPDILdapCacheService cmmpdiLdapCacheService;
     private final CMMPCacheService exchangeCacheService;
@@ -300,17 +306,48 @@ public class CMMPDILdapGroupService {
         // 2. Prepare the context with objectClasses and attributes
         DirContextAdapter context = new DirContextAdapter(dn);
 
-        context.setAttributeValues("objectClass", new String[] {
-                "top",
-                "posixGroup",
-                "group"
-        });
+        context.setUpdateMode(false);
+        context.addAttributeValue(Constants.LdapField.OBJECT_CLASS, "top");
+        context.addAttributeValue(Constants.LdapField.OBJECT_CLASS, "posixGroup");
+        context.addAttributeValue(Constants.LdapField.OBJECT_CLASS, "group");
+
+        context.addAttributeValue(Constants.LdapField.OU_PATH, "/");
+
+        LdapName ldapName = LdapUtils.newLdapName(dn);
+
+        _logMessage = "Generate ldapName = " + ldapName;
+        logger.log(Level.DEBUG, _logMessage);
+
+        StringBuilder currentPath = new StringBuilder();
+        for (Rdn rdn : ldapName.getRdns()) {
+            if ("ou".equalsIgnoreCase(rdn.getType())) {
+                currentPath.append('/').append(rdn.getValue().toString());
+                String _buffer = currentPath.toString();
+
+                _buffer = _buffer.replaceAll("cmmpdi-bdos", "CMMPDI-BDOs");
+                _buffer = _buffer.replaceAll("bdo", "BDO");
+
+                context.addAttributeValue(Constants.LdapField.OU_PATH, _buffer);
+            }
+        }
 
         context.setAttributeValue(Constants.LdapField.MAIL, pCMMPExchangeLdapGroup.getMail().toLowerCase());
         context.setAttributeValue(Constants.LdapField.CN, pCMMPExchangeLdapGroup.getCn());
-        context.setAttributeValue(Constants.LdapField.DISTINGUISHED_NAME, pCMMPExchangeLdapGroup.getDistinguishedName());
+        context.setAttributeValue(Constants.LdapField.DISTINGUISHED_NAME, dn.toString());
         context.setAttributeValue(Constants.LdapField.DISPLAY_NAME, pCMMPExchangeLdapGroup.getDisplayName());
-        context.setAttributeValue(Constants.LdapField.PROXY_ADDRESSES, pCMMPExchangeLdapGroup.getProxyAddresses());
+        context.setAttributeValue(Constants.LdapField.WHEN_CREATED, LDAP_TIMESTAMP_FORMAT.format(Instant.now()));
+        context.setAttributeValue(Constants.LdapField.WHEN_CHANGED, LDAP_TIMESTAMP_FORMAT.format(Instant.now()));
+        context.setAttributeValue(Constants.LdapField.EXTENSION_ATTRIBUTE_7, pCMMPExchangeLdapGroup.getExtensionAttribute7());
+        context.setAttributeValue(Constants.LdapField.HIDE_FROM_ADDRESS_LISTS, pCMMPExchangeLdapGroup.getMsExchHideFromAddressLists());
+
+        if ( pCMMPExchangeLdapGroup.getProxyAddresses() != null ) {
+            String srcProxyAddresses = String.join(",", pCMMPExchangeLdapGroup.getProxyAddresses())
+                    .replaceAll("SMTP:", "")
+                    .replaceAll("smtp:", "");
+
+            context.setAttributeValue(Constants.LdapField.PROXY_ADDRESSES, srcProxyAddresses);
+        }
+
 
         // The expected format is DN of members in CMMP-DI
         List<String> _memberArray = this.convertMembershipListFromCMMP( pCMMPExchangeLdapGroup );
@@ -321,6 +358,15 @@ public class CMMPDILdapGroupService {
 
         _logMessage = "Group context = " + context;
         logger.log(Level.DEBUG, _logMessage);
+
+        try {
+            ldapTemplate.bind(context);
+        }
+        catch (NameNotFoundException e) {
+            _logMessage = String.format("Failed to create group with the context %s due to reason %s", context, e.getMessage());
+            logger.log(Level.ERROR, _logMessage);
+            return false;
+        }
 
         return true;
     }

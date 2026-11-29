@@ -60,10 +60,9 @@ public final class Constants {
         public static final String BASE_WITHOUT_LEADING_COMMA = "OU=BDO,OU=CMMPDI-BDOs";
         public static final String BASE = "," + BASE_WITHOUT_LEADING_COMMA;
 
-        public static final String BDO = "ou=bdo,ou=cmmpdi-bdos";
-        public static final String WGD = "ou=wgd,ou=cmmpdi-bdos";
+        public static final String BDO = "ou=BDO,ou=CMMPDI-BDOs";
+        public static final String WGD = "ou=WGD,ou=CMMPDI-BDOs";
 
-        // TODO: Move to application.properties / environment config (contains UAT DC)
         @Deprecated
         public static final String CMMP_OU_TO_REPLACE_WITH = "OU=CMMPBDOs,DC=uat,DC=cmmp,DC=hksarg";
 
@@ -108,6 +107,7 @@ public final class Constants {
         public static final String HOUSE_IDENTIFIER = "houseIdentifier";
         public static final String ACCT_STATUS = "acctStatus";
         public static final String SAM_ACCOUNT_NAME = "sAMAccountName";
+        public static final String GROUP_TYPE = "groupType";
 
         private LdapField() {}
     }

@@ -8,6 +8,12 @@ import org.springframework.ldap.odm.annotations.Id;
 
 import javax.naming.Name;
 import javax.naming.ldap.LdapName;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeFormatterBuilder;
+import java.time.temporal.ChronoField;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Objects;
@@ -18,6 +24,18 @@ import java.util.Set;
  */
 @Entry(objectClasses = {"top", "posixGroup", "group"})
 public final class CMMPDILdapGroup {
+
+    private static final DateTimeFormatter LDAP_GENERALIZED_TIME =
+            new DateTimeFormatterBuilder()
+                    .appendPattern("yyyyMMddHHmmss")
+                    .optionalStart()
+                    .appendFraction(ChronoField.MILLI_OF_SECOND, 1, 3, true)
+                    .optionalEnd()
+                    .appendOffset("+HHmm", "Z")
+                    .toFormatter();
+
+    private static final DateTimeFormatter LDAP_GENERALIZED_TIME_FORMATTER =
+            DateTimeFormatter.ofPattern("yyyyMMddHHmmss.0'Z'").withZone(ZoneOffset.UTC);
 
     @Id
     @JsonIgnore
@@ -50,6 +68,46 @@ public final class CMMPDILdapGroup {
     @Attribute(name = "hideFromAddressLists")
     private String hideFromAddressLists;
 
+    @Attribute(name = "whenCreated")
+    private String whenCreated;
+
+    @Attribute(name = "whenChanged")
+    private String whenChanged;
+
+    @JsonIgnore
+    public Instant getWhenCreatedInstant() {
+        return safeParseLdapTimestamp(whenCreated);
+    }
+
+    @JsonIgnore
+    public Instant getWhenChangedInstant() {
+        return safeParseLdapTimestamp(whenChanged);
+    }
+
+    private static Instant safeParseLdapTimestamp(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        try {
+            return ZonedDateTime.parse(raw, LDAP_GENERALIZED_TIME).toInstant();
+        } catch (Exception e) {
+            return Instant.now();
+        }
+    }
+
+    public void setWhenCreated(Instant whenCreated) {
+        this.whenCreated = formatLdapTimestamp(whenCreated);
+    }
+
+    public void setWhenChanged(Instant whenChanged) {
+        this.whenChanged = formatLdapTimestamp(whenChanged);
+    }
+
+    private static String formatLdapTimestamp(Instant instant) {
+        return instant != null ? LDAP_GENERALIZED_TIME_FORMATTER.format(instant) : null;
+    }
+
+    @JsonIgnore
     public LdapName getRealDn() {
         return dn;
     }

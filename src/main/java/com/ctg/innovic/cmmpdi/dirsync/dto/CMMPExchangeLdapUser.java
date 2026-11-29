@@ -133,6 +133,9 @@ public class CMMPExchangeLdapUser {
     @Attribute(name = "msExchAddressBookFlags")
     private String msExchAddressBookFlags;
 
+    @Attribute(name = "msExchHideFromAddressLists")
+    private String msExchHideFromAddressLists;
+
     @Attribute(name = "telephoneNumber")
     private String telephoneNumber;
 
@@ -192,6 +195,17 @@ public class CMMPExchangeLdapUser {
 
     public void setTelephoneNumber(String telephoneNumber) {
         this.telephoneNumber = telephoneNumber;
+    }
+
+    public String getMsExchHideFromAddressLists() {
+        if ("false".equalsIgnoreCase(msExchHideFromAddressLists)) {
+            return "FALSE";
+        }
+        return "TRUE";
+    }
+
+    public void setMsExchHideFromAddressLists(String msExchHideFromAddressLists) {
+        this.msExchHideFromAddressLists = msExchHideFromAddressLists;
     }
 
     public void setSn(String sn) {

@@ -86,6 +86,10 @@ public final class CMMPExchangeLdapGroup {
     @Attribute(name = "whenCreated", readonly = true)
     private String whenCreated;
 
+    @Attribute(name = "msExchHideFromAddressLists")
+    private String msExchHideFromAddressLists;
+
+
     // Populated by service after resolving memberDNs -> SMTP addresses
     @Transient
     private List<String> memberSmtpAddresses;
@@ -177,6 +181,17 @@ public final class CMMPExchangeLdapGroup {
 
     public void setDisplayName(String displayName) {
         this.displayName = displayName;
+    }
+
+    public String getMsExchHideFromAddressLists() {
+        if ("false".equalsIgnoreCase(msExchHideFromAddressLists)) {
+            return "FALSE";
+        }
+        return "TRUE";
+    }
+
+    public void setMsExchHideFromAddressLists(String msExchHideFromAddressLists) {
+        this.msExchHideFromAddressLists = msExchHideFromAddressLists;
     }
 
     public String getDistinguishedName() {
