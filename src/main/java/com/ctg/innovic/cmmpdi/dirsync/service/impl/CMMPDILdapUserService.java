@@ -16,6 +16,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.ldap.NameAlreadyBoundException;
 import org.springframework.ldap.UncategorizedLdapException;
 import org.springframework.ldap.core.DirContextAdapter;
+import org.springframework.ldap.core.DirContextOperations;
 import org.springframework.ldap.core.LdapTemplate;
 import org.springframework.ldap.query.LdapQuery;
 import org.springframework.ldap.query.LdapQueryBuilder;
@@ -27,9 +28,7 @@ import javax.mail.internet.InternetAddress;
 import javax.naming.InvalidNameException;
 import javax.naming.Name;
 import javax.naming.NamingException;
-import javax.naming.directory.BasicAttribute;
-import javax.naming.directory.DirContext;
-import javax.naming.directory.ModificationItem;
+import javax.naming.directory.*;
 import javax.naming.ldap.LdapName;
 import javax.naming.ldap.Rdn;
 import java.io.IOException;
@@ -101,7 +100,7 @@ public class CMMPDILdapUserService {
         return result;
     }
 
-    public boolean createOrUpdateCMMPDIUser(@NotNull CMMPExchangeLdapUser exchangeUser) throws InvalidNameException {
+    public boolean createOrUpdateCMMPDIUser(@NotNull CMMPExchangeLdapUser exchangeUser) throws NamingException {
         logEntering();
 
         String smtp = StringUtils.trimToEmpty(exchangeUser.getMail()).toLowerCase(Locale.ROOT);
@@ -150,11 +149,11 @@ public class CMMPDILdapUserService {
     // Creation & Update Workflows
     // -------------------------------------------------------------------------
 
-    protected boolean createCMMPDIUser(CMMPExchangeLdapUser exchangeUser) throws InvalidNameException {
+    protected boolean createCMMPDIUser(CMMPExchangeLdapUser exchangeUser) throws NamingException {
         return createCMMPDIUser(transformToCMMPDIUser(exchangeUser, null));
     }
 
-    protected boolean createCMMPDIUser(CMMPDILdapUser user) throws InvalidNameException {
+    protected boolean createCMMPDIUser(CMMPDILdapUser user) throws NamingException {
         LdapNameBuilder builder = LdapNameBuilder.newInstance(Constants.LdapOu.BDO);
         String[] ous = extractOus(user.getDn());
         logger.debug("OU array = {}", Arrays.toString(ous));
@@ -174,7 +173,7 @@ public class CMMPDILdapUserService {
         return bindAndCacheUser(context, user.getEmail(), false);
     }
 
-    protected boolean createWGDCMMPDIUser(@NotNull CMMPDILdapUser user) throws InvalidNameException {
+    protected boolean createWGDCMMPDIUser(@NotNull CMMPDILdapUser user) throws NamingException {
 
         String _userEmail = (user.getEmail());
 
@@ -502,6 +501,11 @@ public class CMMPDILdapUserService {
         context.setAttributeValue(Constants.LdapField.EXTENSION_ATTRIBUTE_1, user.getExtensionAttribute1());
         context.setAttributeValue(Constants.LdapField.EXTENSION_ATTRIBUTE_3, user.getExtensionAttribute3());
 
+        context.setAttributeValue(Constants.LdapField.USER_CERT_17, user.getUserCert17());
+        context.setAttributeValue(Constants.LdapField.USER_CERT_18, user.getUserCert18());
+        context.setAttributeValue(Constants.LdapField.USER_CERT, user.getUserCert());
+        context.setAttributeValue(Constants.LdapField.G_CERT, user.getgCert());
+
         context.setAttributeValue(Constants.LdapField.PROXY_ADDRESSES, user.getProxyAddresses());
 
         context.setAttributeValue(Constants.LdapField.HIDE_FROM_ADDRESS_LISTS, user.getHideFromAddressLists() );
@@ -527,7 +531,7 @@ public class CMMPDILdapUserService {
         return Base64.getEncoder().encodeToString(derBytes);
     }
 
-    private boolean bindAndCacheUser(DirContextAdapter context, String email, boolean skipIfExists) {
+    private boolean bindAndCacheUser(DirContextAdapter context, String email, boolean skipIfExists) throws NamingException {
         logger.debug("Binding LDAP user context: {}", context);
         if (executionDryrun) {
             return true;
@@ -537,17 +541,33 @@ public class CMMPDILdapUserService {
             ldapTemplate.bind(context);
             cmmpdiLdapCacheService.addUserCache(email);
             return true;
-        } catch (NameAlreadyBoundException | UncategorizedLdapException e) {
-            if (skipIfExists && e.getMessage() != null && e.getMessage().contains("already exists")) {
-                logger.warn("User {} already exists in target LDAP, skipping creation.", context.getDn());
-                return false;
+        }
+        catch (UncategorizedLdapException ne) {
+             DirContextOperations existing = ldapTemplate.lookupContext(context.getDn());
+
+            Attributes attrs = context.getAttributes();
+            for (Attribute attr : Collections.list(attrs.getAll())) {
+
+                String name = attr.getID();
+
+                if (Constants.LdapField.OBJECT_CLASS.equalsIgnoreCase(name)) {
+                    continue;
+                }
+
+                List<?> values = Collections.list(attr.getAll());
+                existing.setAttributeValues(name, values.toArray());
             }
-            logger.error("Failed to bind user {}: {}", context.getDn(), e.getMessage(), e);
-            return !skipIfExists;
-        } catch (Exception e) {
+
+            logger.debug("Updating LDAP user context: {}", existing);
+
+            ldapTemplate.modifyAttributes(existing);
+        }
+        catch (Exception e) {
             logger.error("Failed to bind user {}: {}", context.getDn(), e.getMessage(), e);
             return false;
         }
+
+        return false;
     }
 
     private void dumpLdifIfDebug(String filePath, DirContextAdapter context) {

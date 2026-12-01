@@ -10,23 +10,20 @@ import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
 import org.springframework.stereotype.Component;
 
+import javax.naming.InvalidNameException;
+import javax.naming.NamingException;
+
 @Component
 public class ConsolidateWGDRunner implements ApplicationRunner {
 
     private static Logger logger = LogManager.getLogger(ConsolidateWGDRunner.class);
 
-    //private final String contactInputFileDirectory;
-    //private final PropertiesCmmpSync propertiesCmmpSync;
     private final CMMPDILdapWGDService cmmpdiLdapWGDService;
     private final CMMPDILdapCacheService cmmpdiLdapCacheService;
 
     public ConsolidateWGDRunner(
-            //@Value("${input.user.inputFileDirectory}") String contactInputFileDirectory,
-            //PropertiesCmmpSync propertiesCmmpSync,
             CMMPDILdapWGDService cmmpdiLdapWGDService,
             CMMPDILdapCacheService cmmpdiLdapCacheService) {
-        //this.contactInputFileDirectory = contactInputFileDirectory;
-       // this.propertiesCmmpSync = propertiesCmmpSync;
         this.cmmpdiLdapWGDService = cmmpdiLdapWGDService;
         this.cmmpdiLdapCacheService = cmmpdiLdapCacheService;
     }
@@ -57,17 +54,22 @@ public class ConsolidateWGDRunner implements ApplicationRunner {
             try {
                 cmmpdiLdapWGDService.syncWGDUsers();
             }
-            catch (Exception e) {
-
+            catch (InvalidNameException e) {
+                _logMessage = String.format("Exception in WGD (user) address book refreshing, due to %s", e.getMessage());
+                logger.log(Level.ERROR, _logMessage);
+            } catch (NamingException e) {
+                _logMessage = String.format("Exception in WGD (user) address book refreshing, due to %s", e.getMessage());
+                logger.log(Level.ERROR, _logMessage);
             }
-/*
+
             try {
                 cmmpdiLdapWGDService.syncWGDGroups();
             }
             catch (Exception e) {
-
+                _logMessage = String.format("Exception in WGD (group) address book refreshing, due to %s", e.getMessage());
+                logger.log(Level.ERROR, _logMessage);
             }
- */
+
         }
     }
 

@@ -14,6 +14,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import javax.naming.InvalidNameException;
+import javax.naming.NamingException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -27,14 +28,17 @@ public class CMMPDILdapWGDService {
     private final boolean executionDryrun;
     private final CMMPDILdapCacheService cmmpdiLdapCacheService;
     private final CMMPDILdapUserService cmmpdiLdapUserService;
+    private final CMMPDILdapGroupService cmmpdiLdapGroupService;
 
     public CMMPDILdapWGDService(
             @Value("${execution.dryrun:false}") boolean executionDryrun,
             CMMPDILdapCacheService cmmpdiLdapCacheService,
-            CMMPDILdapUserService cmmpdiLdapUserService) {
+            CMMPDILdapUserService cmmpdiLdapUserService,
+            CMMPDILdapGroupService cmmpdiLdapGroupService) {
         this.executionDryrun = executionDryrun;
         this.cmmpdiLdapCacheService = cmmpdiLdapCacheService;
         this.cmmpdiLdapUserService = cmmpdiLdapUserService;
+        this.cmmpdiLdapGroupService = cmmpdiLdapGroupService;
     }
 
 
@@ -129,6 +133,7 @@ public class CMMPDILdapWGDService {
                 // Only populated to WGD if marked to be so, and not hidden from address book
                 if ( "1".equals(_group.getExtensionAttribute7()) && !_group.isHiddenFromAddressLists()) {
                     _result.add(_group);
+                    logger.log(Level.DEBUG, "in getWGDGroupInBDOOU, " + _group.getEmail());
                 }
             }
         }
@@ -137,7 +142,7 @@ public class CMMPDILdapWGDService {
     }
 
 
-    protected void syncWGDUserBySearchKey(String pSearchKey) throws InvalidNameException {
+    protected void syncWGDUserBySearchKey(String pSearchKey) throws NamingException {
 
         String _logMessage = Constants.Logging.ENTERING + LogUtils.getCurrentClassName() + "." + LogUtils.getCurrentMethodName();
         logger.log(Level.TRACE, _logMessage);
@@ -178,7 +183,11 @@ public class CMMPDILdapWGDService {
 
         List<CMMPDILdapGroup> _bdoGroups = getWGDGroupInBDOOU(pSearchKey);
 
+        //logger.log(Level.DEBUG, _bdoGroups.size() + "in _bdoGroups");
+
         List<CMMPDILdapGroup> _wgdGroups = getWGDGroupInWGDOU(pSearchKey);
+
+        //logger.log(Level.DEBUG, _wgdGroups.size() + "in _wgdGroups");
 
         List<CMMPDILdapGroup> _inWGDButNotInBDO = (List<CMMPDILdapGroup>) CollectionUtils.subtract(_wgdGroups, _bdoGroups);
 
@@ -190,25 +199,33 @@ public class CMMPDILdapWGDService {
 
         List<CMMPDILdapGroup> _inBDOButNotInWGD = (List<CMMPDILdapGroup>) CollectionUtils.subtract(_bdoGroups, _wgdGroups);
 
-        for ( CMMPDILdapGroup bdoUser : _inBDOButNotInWGD ){
-            String _logMessage = bdoUser.getEmail() + " could not be found in WGD OUs, adding BDO user into WGD";
+        for ( CMMPDILdapGroup bdoGroup : _inBDOButNotInWGD ){
+            String _logMessage = bdoGroup.getEmail() + " could not be found in WGD OUs, adding BDO user into WGD";
+            logger.log(Level.INFO, _logMessage);
+            this.cmmpdiLdapGroupService.createWGDCMMPDIGroup(bdoGroup);
+        }
+
+        List<CMMPDILdapGroup> unionGroupList = new ArrayList<>(CollectionUtils.intersection(_bdoGroups, _wgdGroups));
+
+        for ( CMMPDILdapGroup bdoGroup : unionGroupList ){
+            String _logMessage = bdoGroup.getEmail() + " found in both BDO and WGD OU, updating from BDO";
             logger.log(Level.INFO, _logMessage);
             //this.cmmpdiLdapUserService.createWGDCMMPDIUser(bdoUser);
         }
     }
 
 
-    public void syncWGDGroups() throws InvalidNameException {
+    public void syncWGDGroups() throws NamingException {
         syncWGDObjects(Constants.WgdOperation.GROUP.getCode());
     }
 
 
-    public void syncWGDUsers() throws InvalidNameException {
+    public void syncWGDUsers() throws NamingException {
         syncWGDObjects(Constants.WgdOperation.USER.getCode());
     }
 
 
-    private void syncWGDObjects(int mode) throws InvalidNameException {
+    private void syncWGDObjects(int mode) throws NamingException {
 
         int length = 2;
         char[] chars = new char[length];

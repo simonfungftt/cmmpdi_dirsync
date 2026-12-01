@@ -286,6 +286,107 @@ public class CMMPDILdapGroupService {
     }
 
 
+    public boolean createWGDCMMPDIGroup(@NotNull CMMPDILdapGroup pCMMPDILdapGroup) throws InvalidNameException {
+        logEntering();
+
+        String _userEmail = (pCMMPDILdapGroup.getEmail());
+
+        String cn = "wgd_" + getLocalPart(_userEmail);
+        Name dn = LdapNameBuilder.newInstance()
+                .add("OU", "CMMPDI-BDOs")
+                .add("OU", "WGD")
+                .add("OU", "Group")
+                .add("cn", cn)
+                .build();
+
+        DirContextAdapter context = new DirContextAdapter(dn);
+
+        LdapNameBuilder builder = LdapNameBuilder.newInstance(Constants.LdapOu.WGD);
+
+        String[] ous = extractOus(pCMMPDILdapGroup.getDn());
+
+        //for (int i = ous.length - 2; i >= 0; i--) {
+       //     builder.add("ou", ous[i]);
+        //}
+
+        //String cn = getLocalPart(pCMMPExchangeLdapGroup.getMail().toLowerCase());
+        //Name dn = builder.add("cn", cn).build();
+
+        String _logMessage = "Generate DN = " + dn.toString();
+        logger.log(Level.DEBUG, _logMessage);
+
+        // 2. Prepare the context with objectClasses and attributes
+        //DirContextAdapter context = new DirContextAdapter(dn);
+
+        context.setUpdateMode(false);
+        context.addAttributeValue(Constants.LdapField.OBJECT_CLASS, "top");
+        context.addAttributeValue(Constants.LdapField.OBJECT_CLASS, "posixGroup");
+        context.addAttributeValue(Constants.LdapField.OBJECT_CLASS, "group");
+
+        /*
+        context.addAttributeValue(Constants.LdapField.OU_PATH, "/");
+
+        LdapName ldapName = LdapUtils.newLdapName(dn);
+
+        _logMessage = "Generate ldapName = " + ldapName;
+        logger.log(Level.DEBUG, _logMessage);
+
+        StringBuilder currentPath = new StringBuilder();
+        for (Rdn rdn : ldapName.getRdns()) {
+            if ("ou".equalsIgnoreCase(rdn.getType())) {
+                currentPath.append('/').append(rdn.getValue().toString());
+                String _buffer = currentPath.toString();
+
+                _buffer = _buffer.replaceAll("cmmpdi-bdos", "CMMPDI-BDOs");
+                _buffer = _buffer.replaceAll("bdo", "BDO");
+
+                context.addAttributeValue(Constants.LdapField.OU_PATH, _buffer);
+            }
+        }
+*/
+
+        context.setAttributeValue(Constants.LdapField.MAIL, pCMMPDILdapGroup.getEmail().toLowerCase());
+        context.setAttributeValue(Constants.LdapField.CN, cn);
+        context.setAttributeValue(Constants.LdapField.DISTINGUISHED_NAME, dn.toString());
+        context.setAttributeValue(Constants.LdapField.DISPLAY_NAME, pCMMPDILdapGroup.getDisplayName());
+        context.setAttributeValue(Constants.LdapField.WHEN_CREATED, LDAP_TIMESTAMP_FORMAT.format(Instant.now()));
+        context.setAttributeValue(Constants.LdapField.WHEN_CHANGED, LDAP_TIMESTAMP_FORMAT.format(Instant.now()));
+        context.setAttributeValue(Constants.LdapField.EXTENSION_ATTRIBUTE_7, pCMMPDILdapGroup.getExtensionAttribute7());
+        context.setAttributeValue(Constants.LdapField.HIDE_FROM_ADDRESS_LISTS, pCMMPDILdapGroup.getHideFromAddressLists());
+
+        if ( pCMMPDILdapGroup.getProxyAddresses() != null ) {
+            String srcProxyAddresses = String.join(",", pCMMPDILdapGroup.getProxyAddresses())
+                    .replaceAll("SMTP:", "")
+                    .replaceAll("smtp:", "");
+
+            context.setAttributeValue(Constants.LdapField.PROXY_ADDRESSES, srcProxyAddresses);
+        }
+
+
+        Name[] _memberArray = pCMMPDILdapGroup.getMembers().toArray(new Name[0]);
+
+        if (_memberArray != null) {
+            for (Name member : _memberArray) {
+                context.addAttributeValue(Constants.LdapField.MEMBER, member.toString());
+            }
+        }
+
+        _logMessage = "Group context = " + context;
+        logger.log(Level.DEBUG, _logMessage);
+
+        try {
+            ldapTemplate.bind(context);
+        }
+        catch (NameNotFoundException e) {
+            _logMessage = String.format("Failed to create group with the context %s due to reason %s", context, e.getMessage());
+            logger.log(Level.ERROR, _logMessage);
+            return false;
+        }
+
+        return true;
+    }
+
+
     public boolean createCMMPDIGroup(@NotNull CMMPExchangeLdapGroup pCMMPExchangeLdapGroup) throws InvalidNameException, DirSyncApplicationException {
         logEntering();
 
