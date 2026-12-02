@@ -183,11 +183,7 @@ public class CMMPDILdapWGDService {
 
         List<CMMPDILdapGroup> _bdoGroups = getWGDGroupInBDOOU(pSearchKey);
 
-        //logger.log(Level.DEBUG, _bdoGroups.size() + "in _bdoGroups");
-
         List<CMMPDILdapGroup> _wgdGroups = getWGDGroupInWGDOU(pSearchKey);
-
-        //logger.log(Level.DEBUG, _wgdGroups.size() + "in _wgdGroups");
 
         List<CMMPDILdapGroup> _inWGDButNotInBDO = (List<CMMPDILdapGroup>) CollectionUtils.subtract(_wgdGroups, _bdoGroups);
 
@@ -210,7 +206,7 @@ public class CMMPDILdapWGDService {
         for ( CMMPDILdapGroup bdoGroup : unionGroupList ){
             String _logMessage = bdoGroup.getEmail() + " found in both BDO and WGD OU, updating from BDO";
             logger.log(Level.INFO, _logMessage);
-            //this.cmmpdiLdapUserService.createWGDCMMPDIUser(bdoUser);
+            this.cmmpdiLdapGroupService.updateWGDCMMPDIGroup(bdoGroup);
         }
     }
 

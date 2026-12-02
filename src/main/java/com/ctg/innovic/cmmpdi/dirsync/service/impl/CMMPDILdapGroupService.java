@@ -215,7 +215,7 @@ public class CMMPDILdapGroupService {
         logger.debug("WGD Group context = {}", context);
         return bindOrUpdateGroup(context, true);
     }
-
+/*
     public boolean createCMMPDIGroup(@NotNull CMMPExchangeLdapGroup exchangeGroup)
             throws InvalidNameException, DirSyncApplicationException {
         logEntering();
@@ -265,7 +265,245 @@ public class CMMPDILdapGroupService {
         logger.debug("BDO Group context = {}", context);
         return bindOrUpdateGroup(context, false);
     }
+*/
 
+    public boolean createCMMPDIGroup(@NotNull CMMPExchangeLdapGroup exchangeGroup)
+            throws InvalidNameException, DirSyncApplicationException {
+        logEntering();
+
+        String smtp = normalizeEmail(exchangeGroup.getMail());
+        String cn = getLocalPart(smtp);
+        if (cn == null) {
+            logger.error("Cannot upsert BDO group: invalid or missing email '{}'", exchangeGroup.getMail());
+            return false;
+        }
+
+        LdapNameBuilder builder = LdapNameBuilder.newInstance(Constants.LdapOu.BDO);
+        String[] ous = extractOus(Objects.toString(exchangeGroup.getDn(), ""));
+        for (int i = ous.length - 2; i >= 0; i--) {
+            builder.add("ou", ous[i]);
+        }
+        Name targetDn = builder.add("cn", cn).build();
+
+        // 1. Check LDAP directly (target DN first, then cross-OU fallback by mail/cn)
+        DirContextOperations existing = findExistingGroupContext(targetDn, smtp, cn);
+        if (existing != null) {
+            return updateExistingGroupContext(exchangeGroup, existing);
+        }
+
+        // 2. Group does not exist — build new entry context
+        DirContextAdapter context = buildBdoGroupContext(exchangeGroup, targetDn, smtp, cn);
+        logger.debug("Binding new BDO Group context = {}", context);
+
+        if (executionDryrun) {
+            return true;
+        }
+
+        try {
+            ldapTemplate.bind(context);
+            return true;
+        } catch (NameNotFoundException missingParent) {
+            logger.warn("Parent OU missing for '{}'; creating OU hierarchy and retrying bind.", targetDn);
+            try {
+                createParentOuHierarchyIfNotExists(targetDn);
+                ldapTemplate.bind(context);
+                return true;
+            } catch (NameAlreadyBoundException e) {
+                return retryUpdateAfterCollision(exchangeGroup, targetDn, smtp, cn);
+            } catch (UncategorizedLdapException e) {
+                if (isAlreadyExistsError(e)) {
+                    return retryUpdateAfterCollision(exchangeGroup, targetDn, smtp, cn);
+                }
+                logger.error("Failed to bind group '{}' after OU creation: {}", targetDn, e.getMessage(), e);
+                return false;
+            } catch (Exception retryEx) {
+                logger.error("Failed to bind group '{}' after OU creation: {}", targetDn, retryEx.getMessage(), retryEx);
+                return false;
+            }
+        } catch (NameAlreadyBoundException e) {
+            // Race condition or server-side uniqueness collision
+            return retryUpdateAfterCollision(exchangeGroup, targetDn, smtp, cn);
+        } catch (UncategorizedLdapException e) {
+            if (isAlreadyExistsError(e)) {
+                return retryUpdateAfterCollision(exchangeGroup, targetDn, smtp, cn);
+            }
+            logger.error("Failed to bind group '{}' (UncategorizedLdapException): {}", targetDn, e.getMessage(), e);
+            return false;
+        } catch (Exception e) {
+            logger.error("Failed to bind group '{}': {}", targetDn, e.getMessage(), e);
+            return false;
+        }
+    }
+    private DirContextAdapter buildBdoGroupContext(
+            CMMPExchangeLdapGroup exchangeGroup,
+            Name dn,
+            String smtp,
+            String cn) throws DirSyncApplicationException {
+
+        DirContextAdapter context = new DirContextAdapter(dn);
+        context.setUpdateMode(false);
+        context.setAttributeValues(Constants.LdapField.OBJECT_CLASS, new String[]{
+                "top", "posixGroup", "group"
+        });
+        context.setAttributeValues(Constants.LdapField.OU_PATH, buildOuPaths(dn));
+
+        String now = LDAP_TIMESTAMP_FORMAT.format(Instant.now());
+        context.setAttributeValue(Constants.LdapField.MAIL, smtp);
+        context.setAttributeValue(Constants.LdapField.CN, cn);
+        context.setAttributeValue(Constants.LdapField.DISTINGUISHED_NAME, dn.toString());
+        setAttributeIfNotBlank(context, Constants.LdapField.DISPLAY_NAME, exchangeGroup.getDisplayName());
+        context.setAttributeValue(Constants.LdapField.WHEN_CREATED, now);
+        context.setAttributeValue(Constants.LdapField.WHEN_CHANGED, now);
+        setAttributeIfNotBlank(context, Constants.LdapField.EXTENSION_ATTRIBUTE_7, exchangeGroup.getExtensionAttribute7());
+        setAttributeIfNotBlank(context, Constants.LdapField.HIDE_FROM_ADDRESS_LISTS,
+                toCleanString(exchangeGroup.getMsExchHideFromAddressLists()));
+        setAttributeIfNotBlank(context, Constants.LdapField.PROXY_ADDRESSES,
+                normalizeProxyAddresses(exchangeGroup.getProxyAddresses()));
+
+        List<String> translatedMembers = this.convertMembershipListFromCMMP(exchangeGroup);
+        if (!translatedMembers.isEmpty()) {
+            context.setAttributeValues(Constants.LdapField.MEMBER, translatedMembers.toArray(new String[0]));
+        }
+
+        return context;
+    }
+
+    private DirContextOperations findExistingGroupContext(Name targetDn, String smtp, String cn) {
+        try {
+            return ldapTemplate.lookupContext(targetDn);
+        } catch (NameNotFoundException notAtTargetDn) {
+            // Fallback search across OUs in case the server enforces global uniqueness on mail or cn
+            LdapQuery query = LdapQueryBuilder.query()
+                    .base(Constants.LdapOu.BDO)
+                    .where(Constants.LdapField.OBJECT_CLASS).is("group")
+                    .and(LdapQueryBuilder.query()
+                            .where(Constants.LdapField.MAIL).is(smtp)
+                            .or(Constants.LdapField.CN).is(cn));
+
+            List<DirContextOperations> matches = ldapTemplate.search(
+                    query,
+                    (ContextMapper<DirContextOperations>) ctx -> (DirContextOperations) ctx
+            );
+            if (matches.isEmpty()) {
+                return null;
+            }
+            Name existingDn = matches.get(0).getDn();
+            logger.warn("Group (mail='{}', cn='{}') already exists at '{}' instead of '{}'; updating existing entry.",
+                    smtp, cn, existingDn, targetDn);
+            return ldapTemplate.lookupContext(existingDn);
+        }
+    }
+
+    private boolean retryUpdateAfterCollision(
+            CMMPExchangeLdapGroup exchangeGroup,
+            Name targetDn,
+            String smtp,
+            String cn) throws DirSyncApplicationException {
+
+        DirContextOperations existing = findExistingGroupContext(targetDn, smtp, cn);
+        if (existing == null) {
+            logger.error("Server reported group '{}' already exists, but lookup returned no match.", targetDn);
+            return false;
+        }
+        return updateExistingGroupContext(exchangeGroup, existing);
+    }
+
+    private boolean updateExistingGroupContext(
+            CMMPExchangeLdapGroup exchangeGroup,
+            DirContextOperations existing) throws DirSyncApplicationException {
+
+        Name existingDn = existing.getDn();
+        List<ModificationItem> mods = new ArrayList<>();
+
+        // 1. Diff scalar attributes
+        addDiffIfChanged(mods, Constants.LdapField.MAIL,
+                normalizeEmail(exchangeGroup.getMail()),
+                normalizeEmail(existing.getStringAttribute(Constants.LdapField.MAIL)));
+
+        addDiffIfChanged(mods, Constants.LdapField.DISPLAY_NAME,
+                toCleanString(exchangeGroup.getDisplayName()),
+                toCleanString(existing.getStringAttribute(Constants.LdapField.DISPLAY_NAME)));
+
+        addDiffIfChanged(mods, Constants.LdapField.EXTENSION_ATTRIBUTE_7,
+                toCleanString(exchangeGroup.getExtensionAttribute7()),
+                toCleanString(existing.getStringAttribute(Constants.LdapField.EXTENSION_ATTRIBUTE_7)));
+
+        addDiffIfChanged(mods, Constants.LdapField.HIDE_FROM_ADDRESS_LISTS,
+                toCleanString(exchangeGroup.getMsExchHideFromAddressLists()),
+                toCleanString(existing.getStringAttribute(Constants.LdapField.HIDE_FROM_ADDRESS_LISTS)));
+
+        addDiffIfChanged(mods, Constants.LdapField.PROXY_ADDRESSES,
+                normalizeProxyAddresses(exchangeGroup.getProxyAddresses()),
+                normalizeProxyAddresses(existing.getStringAttribute(Constants.LdapField.PROXY_ADDRESSES)));
+
+        // 2. Diff group members (case-insensitive DN comparison)
+        Map<String, String> existingMembersByKey = new LinkedHashMap<>();
+        String[] currentMemberAttrs = existing.getStringAttributes(Constants.LdapField.MEMBER);
+        if (currentMemberAttrs != null) {
+            for (String memberDn : currentMemberAttrs) {
+                if (StringUtils.isNotBlank(memberDn)) {
+                    String trimmed = memberDn.trim();
+                    existingMembersByKey.putIfAbsent(canonicalDnKey(trimmed), trimmed);
+                }
+            }
+        }
+
+        Map<String, String> targetMembersByKey = new LinkedHashMap<>();
+        for (String translatedDn : this.convertMembershipListFromCMMP(exchangeGroup)) {
+            if (StringUtils.isNotBlank(translatedDn)) {
+                String trimmed = translatedDn.trim();
+                targetMembersByKey.putIfAbsent(canonicalDnKey(trimmed), trimmed);
+            }
+        }
+
+        List<String> toAdd = new ArrayList<>();
+        for (Map.Entry<String, String> entry : targetMembersByKey.entrySet()) {
+            if (!existingMembersByKey.containsKey(entry.getKey())) {
+                toAdd.add(entry.getValue());
+            }
+        }
+
+        List<String> toRemove = new ArrayList<>();
+        for (Map.Entry<String, String> entry : existingMembersByKey.entrySet()) {
+            if (!targetMembersByKey.containsKey(entry.getKey())) {
+                toRemove.add(entry.getValue());
+            }
+        }
+
+        // Apply ADD before REMOVE in one atomic modify request
+        if (!toAdd.isEmpty()) {
+            BasicAttribute addAttr = new BasicAttribute(Constants.LdapField.MEMBER);
+            toAdd.forEach(addAttr::add);
+            mods.add(new ModificationItem(DirContext.ADD_ATTRIBUTE, addAttr));
+        }
+        if (!toRemove.isEmpty()) {
+            BasicAttribute removeAttr = new BasicAttribute(Constants.LdapField.MEMBER);
+            toRemove.forEach(removeAttr::add);
+            mods.add(new ModificationItem(DirContext.REMOVE_ATTRIBUTE, removeAttr));
+        }
+
+        if (mods.isEmpty()) {
+            logger.debug("No changes detected during group upsert for '{}'", existingDn);
+            return true;
+        }
+
+        mods.add(new ModificationItem(DirContext.REPLACE_ATTRIBUTE,
+                new BasicAttribute(Constants.LdapField.WHEN_CHANGED, LDAP_TIMESTAMP_FORMAT.format(Instant.now()))));
+
+        mods.forEach(mod -> logger.info("{} {}", existingDn, mod));
+
+        if (executionDryrun) {
+            return true;
+        }
+
+        try {
+            ldapTemplate.modifyAttributes(existingDn, mods.toArray(new ModificationItem[0]));
+            return true;
+        } catch (Exception e) {
+            logger.error("Failed to update group '{}': {}", existingDn, e.getMessage(), e);
+            return false;
+        }
+    }
     // -------------------------------------------------------------------------
     // Update & Membership Sync Workflows
     // -------------------------------------------------------------------------
@@ -320,6 +558,130 @@ public class CMMPDILdapGroupService {
             return true;
         } catch (Exception e) {
             logger.error("Failed to update group attributes for '{}': {}", dn, e.getMessage(), e);
+            return false;
+        }
+    }
+
+    public boolean updateWGDCMMPDIGroup(@NotNull CMMPDILdapGroup bdoGroup) {
+        logEntering();
+
+        String smtp = normalizeEmail(bdoGroup.getEmail());
+        String localPart = getLocalPart(smtp);
+        if (localPart == null) {
+            logger.error("Cannot update WGD group: invalid or missing email '{}'", bdoGroup.getEmail());
+            return false;
+        }
+
+        String cn = "wgd_" + localPart;
+        Name dn = LdapNameBuilder.newInstance()
+                .add("OU", "CMMPDI-BDOs")
+                .add("OU", "WGD")
+                .add("OU", "Group")
+                .add("cn", cn)
+                .build();
+
+        DirContextOperations existing;
+        try {
+            existing = ldapTemplate.lookupContext(dn);
+        } catch (NameNotFoundException e) {
+            logger.warn("WGD group '{}' not found during update; creating it instead.", dn);
+            return createWGDCMMPDIGroup(bdoGroup);
+        } catch (Exception e) {
+            logger.error("Failed to lookup WGD group '{}': {}", dn, e.getMessage(), e);
+            return false;
+        }
+
+        List<ModificationItem> mods = new ArrayList<>();
+
+        // 1. Diff scalar attributes matching createWGDCMMPDIGroup
+        addDiffIfChanged(mods, Constants.LdapField.MAIL,
+                smtp,
+                normalizeEmail(existing.getStringAttribute(Constants.LdapField.MAIL)));
+
+        addDiffIfChanged(mods, Constants.LdapField.DISPLAY_NAME,
+                toCleanString(bdoGroup.getDisplayName()),
+                toCleanString(existing.getStringAttribute(Constants.LdapField.DISPLAY_NAME)));
+
+        addDiffIfChanged(mods, Constants.LdapField.EXTENSION_ATTRIBUTE_7,
+                toCleanString(bdoGroup.getExtensionAttribute7()),
+                toCleanString(existing.getStringAttribute(Constants.LdapField.EXTENSION_ATTRIBUTE_7)));
+
+        addDiffIfChanged(mods, Constants.LdapField.HIDE_FROM_ADDRESS_LISTS,
+                toCleanString(bdoGroup.getHideFromAddressLists()),
+                toCleanString(existing.getStringAttribute(Constants.LdapField.HIDE_FROM_ADDRESS_LISTS)));
+
+        addDiffIfChanged(mods, Constants.LdapField.PROXY_ADDRESSES,
+                normalizeProxyAddresses(bdoGroup.getProxyAddresses()),
+                normalizeProxyAddresses(existing.getStringAttribute(Constants.LdapField.PROXY_ADDRESSES)));
+
+        // 2. Diff group membership (case-insensitive DN comparison)
+        Map<String, String> existingMembersByKey = new LinkedHashMap<>();
+        String[] currentMemberAttrs = existing.getStringAttributes(Constants.LdapField.MEMBER);
+        if (currentMemberAttrs != null) {
+            for (String memberDn : currentMemberAttrs) {
+                if (StringUtils.isNotBlank(memberDn)) {
+                    String trimmed = memberDn.trim();
+                    existingMembersByKey.putIfAbsent(canonicalDnKey(trimmed), trimmed);
+                }
+            }
+        }
+
+        Map<String, String> targetMembersByKey = new LinkedHashMap<>();
+        Collection<Name> bdoMembers = bdoGroup.getMembers();
+        if (bdoMembers != null) {
+            for (Name member : bdoMembers) {
+                if (member != null && StringUtils.isNotBlank(member.toString())) {
+                    String trimmed = member.toString().trim();
+                    targetMembersByKey.putIfAbsent(canonicalDnKey(trimmed), trimmed);
+                }
+            }
+        }
+
+        List<String> toAdd = new ArrayList<>();
+        for (Map.Entry<String, String> entry : targetMembersByKey.entrySet()) {
+            if (!existingMembersByKey.containsKey(entry.getKey())) {
+                toAdd.add(entry.getValue());
+            }
+        }
+
+        List<String> toRemove = new ArrayList<>();
+        for (Map.Entry<String, String> entry : existingMembersByKey.entrySet()) {
+            if (!targetMembersByKey.containsKey(entry.getKey())) {
+                toRemove.add(entry.getValue());
+            }
+        }
+
+        // Apply ADD before REMOVE in one atomic modify request
+        if (!toAdd.isEmpty()) {
+            BasicAttribute addAttr = new BasicAttribute(Constants.LdapField.MEMBER);
+            toAdd.forEach(addAttr::add);
+            mods.add(new ModificationItem(DirContext.ADD_ATTRIBUTE, addAttr));
+        }
+        if (!toRemove.isEmpty()) {
+            BasicAttribute removeAttr = new BasicAttribute(Constants.LdapField.MEMBER);
+            toRemove.forEach(removeAttr::add);
+            mods.add(new ModificationItem(DirContext.REMOVE_ATTRIBUTE, removeAttr));
+        }
+
+        if (mods.isEmpty()) {
+            logger.debug("No difference detected for WGD group '{}'", dn);
+            return true;
+        }
+
+        mods.add(new ModificationItem(DirContext.REPLACE_ATTRIBUTE,
+                new BasicAttribute(Constants.LdapField.WHEN_CHANGED, LDAP_TIMESTAMP_FORMAT.format(Instant.now()))));
+
+        mods.forEach(mod -> logger.info("{} {}", dn, mod));
+
+        if (executionDryrun) {
+            return true;
+        }
+
+        try {
+            ldapTemplate.modifyAttributes(dn, mods.toArray(new ModificationItem[0]));
+            return true;
+        } catch (Exception e) {
+            logger.error("Failed to update WGD group '{}': {}", dn, e.getMessage(), e);
             return false;
         }
     }
