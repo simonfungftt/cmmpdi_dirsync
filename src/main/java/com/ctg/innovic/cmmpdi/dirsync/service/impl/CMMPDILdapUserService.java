@@ -51,6 +51,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
@@ -284,7 +285,7 @@ public class CMMPDILdapUserService {
         return bindAndCacheUser(context, user.getEmail(), false);
     }
 
-    protected boolean createWGDCMMPDIUser(@NotNull CMMPDILdapUser user) throws NamingException {
+    public boolean createWGDCMMPDIUser(@NotNull CMMPDILdapUser user) throws NamingException {
         String localPart = getLocalPart(user.getEmail());
         if (localPart == null) {
             logger.error("Cannot create WGD user: invalid or missing email '{}'", user.getEmail());
@@ -318,6 +319,162 @@ public class CMMPDILdapUserService {
 
         dumpLdifIfDebug("debug/" + cn + ".ldif", context);
         return bindAndCacheUser(context, user.getEmail(), true);
+    }
+
+    /**
+     * Updates an existing WGD user from its corresponding BDO user by diffing attributes,
+     * logging changed fields (before/current), and preserving WGD-specific attributes
+     * ({@code userAccountControl=514}, {@code acctStatus=D}, {@code ouPath}, {@code memberOf}).
+     */
+    public boolean updateWGDCMMPDIUser(@NotNull CMMPDILdapUser bdoUser) throws NamingException {
+        logEntering();
+
+        String smtp = normalizeEmail(bdoUser.getEmail());
+        String localPart = getLocalPart(smtp);
+        if (localPart == null) {
+            logger.error("Cannot update WGD user: invalid or missing email '{}'", LogUtils.sanitize(bdoUser.getEmail()));
+            return false;
+        }
+
+        String cn = "wgd_" + localPart;
+        Name dn = LdapNameBuilder.newInstance()
+                .add("OU", "CMMPDI-BDOs")
+                .add("OU", "WGD")
+                .add("OU", "User")
+                .add("cn", cn)
+                .build();
+
+        DirContextOperations existing;
+        try {
+            existing = ldapTemplate.lookupContext(dn);
+        } catch (NameNotFoundException e) {
+            logger.warn("WGD user '{}' not found during update; creating it instead.", LogUtils.sanitize(dn));
+            return createWGDCMMPDIUser(bdoUser);
+        } catch (Exception e) {
+            logger.error("Failed to lookup WGD user '{}': {}", LogUtils.sanitize(dn), e.getMessage(), e);
+            return false;
+        }
+
+        List<ModificationItem> mods = new ArrayList<>();
+
+        addDiffIfChanged(mods, Constants.LdapField.MAIL,
+                smtp, normalizeEmail(existing.getStringAttribute(Constants.LdapField.MAIL)));
+        addDiffIfChanged(mods, Constants.LdapField.SN,
+                toCleanString(bdoUser.getSurname()), toCleanString(existing.getStringAttribute(Constants.LdapField.SN)));
+        addDiffIfChanged(mods, Constants.LdapField.GIVEN_NAME,
+                toCleanString(bdoUser.getFirstName()), toCleanString(existing.getStringAttribute(Constants.LdapField.GIVEN_NAME)));
+        addDiffIfChanged(mods, Constants.LdapField.DISPLAY_NAME,
+                toCleanString(bdoUser.getDisplayName()), toCleanString(existing.getStringAttribute(Constants.LdapField.DISPLAY_NAME)));
+        addDiffIfChanged(mods, Constants.LdapField.TELEPHONE_NUMBER,
+                toCleanString(bdoUser.getTelephoneNumber()), toCleanString(existing.getStringAttribute(Constants.LdapField.TELEPHONE_NUMBER)));
+        addDiffIfChanged(mods, Constants.LdapField.TITLE,
+                toCleanString(bdoUser.getTitle()), toCleanString(existing.getStringAttribute(Constants.LdapField.TITLE)));
+        addDiffIfChanged(mods, Constants.LdapField.PHYSICAL_DELIVERY_OFFICE_NAME,
+                toCleanString(bdoUser.getPhysicalDeliveryOfficeName()),
+                toCleanString(existing.getStringAttribute(Constants.LdapField.PHYSICAL_DELIVERY_OFFICE_NAME)));
+        addDiffIfChanged(mods, Constants.LdapField.DESCRIPTION,
+                toCleanString(bdoUser.getDescription()), toCleanString(existing.getStringAttribute(Constants.LdapField.DESCRIPTION)));
+        addDiffIfChanged(mods, Constants.LdapField.DEPARTMENT,
+                toCleanString(bdoUser.getDepartment()), toCleanString(existing.getStringAttribute(Constants.LdapField.DEPARTMENT)));
+        addDiffIfChanged(mods, Constants.LdapField.POST_OFFICE_BOX,
+                toCleanString(bdoUser.getPostOfficeBox()), toCleanString(existing.getStringAttribute(Constants.LdapField.POST_OFFICE_BOX)));
+        addDiffIfChanged(mods, Constants.LdapField.HOME_PHONE,
+                toCleanString(bdoUser.getHomePhone()), toCleanString(existing.getStringAttribute(Constants.LdapField.HOME_PHONE)));
+        addDiffIfChanged(mods, Constants.LdapField.PAGER,
+                toCleanString(bdoUser.getPager()), toCleanString(existing.getStringAttribute(Constants.LdapField.PAGER)));
+        addDiffIfChanged(mods, Constants.LdapField.WWW_HOME_PAGE,
+                toCleanString(bdoUser.getwWWHomePage()), toCleanString(existing.getStringAttribute(Constants.LdapField.WWW_HOME_PAGE)));
+        addDiffIfChanged(mods, Constants.LdapField.COUNTRY_CODE,
+                toCleanString(bdoUser.getCountryCode()), toCleanString(existing.getStringAttribute(Constants.LdapField.COUNTRY_CODE)));
+        addDiffIfChanged(mods, Constants.LdapField.EXTENSION_ATTRIBUTE_1,
+                toCleanString(bdoUser.getExtensionAttribute1()), toCleanString(existing.getStringAttribute(Constants.LdapField.EXTENSION_ATTRIBUTE_1)));
+        addDiffIfChanged(mods, Constants.LdapField.EXTENSION_ATTRIBUTE_3,
+                toCleanString(bdoUser.getExtensionAttribute3()), toCleanString(existing.getStringAttribute(Constants.LdapField.EXTENSION_ATTRIBUTE_3)));
+        addDiffIfChanged(mods, Constants.LdapField.EXTENSION_ATTRIBUTE_4,
+                toCleanString(bdoUser.getExtensionAttribute4()), toCleanString(existing.getStringAttribute(Constants.LdapField.EXTENSION_ATTRIBUTE_4)));
+        addDiffIfChanged(mods, Constants.LdapField.EXTENSION_ATTRIBUTE_5,
+                toCleanString(bdoUser.getExtensionAttribute5()), toCleanString(existing.getStringAttribute(Constants.LdapField.EXTENSION_ATTRIBUTE_5)));
+        addDiffIfChanged(mods, Constants.LdapField.EXTENSION_ATTRIBUTE_7,
+                toCleanString(bdoUser.getExtensionAttribute7()), toCleanString(existing.getStringAttribute(Constants.LdapField.EXTENSION_ATTRIBUTE_7)));
+        addDiffIfChanged(mods, Constants.LdapField.EXTENSION_ATTRIBUTE_10,
+                toCleanString(bdoUser.getExtensionAttribute10()), toCleanString(existing.getStringAttribute(Constants.LdapField.EXTENSION_ATTRIBUTE_10)));
+        addDiffIfChanged(mods, Constants.LdapField.EXTENSION_ATTRIBUTE_11,
+                toCleanString(bdoUser.getExtensionAttribute11()), toCleanString(existing.getStringAttribute(Constants.LdapField.EXTENSION_ATTRIBUTE_11)));
+        addDiffIfChanged(mods, Constants.LdapField.EXTENSION_ATTRIBUTE_12,
+                toCleanString(bdoUser.getExtensionAttribute12()), toCleanString(existing.getStringAttribute(Constants.LdapField.EXTENSION_ATTRIBUTE_12)));
+        addDiffIfChanged(mods, Constants.LdapField.PROXY_ADDRESSES,
+                normalizeProxyAddressesString(bdoUser.getProxyAddresses()),
+                normalizeProxyAddressesString(existing.getStringAttribute(Constants.LdapField.PROXY_ADDRESSES)));
+        addDiffIfChanged(mods, Constants.LdapField.HIDE_FROM_ADDRESS_LISTS,
+                toCleanString(bdoUser.getHideFromAddressLists()),
+                toCleanString(existing.getStringAttribute(Constants.LdapField.HIDE_FROM_ADDRESS_LISTS)));
+
+        String bdoUserCert = normalizeStoredCertToBase64(bdoUser.getUserCert());
+        String existingUserCert = normalizeStoredCertToBase64(
+                toByteArray(existing.getObjectAttribute(Constants.LdapField.USER_CERT)));
+        addDiffIfChanged(mods, Constants.LdapField.USER_CERT, bdoUserCert, existingUserCert);
+
+        String bdoGCert = normalizeStoredCertToBase64(bdoUser.getgCert());
+        String existingGCert = normalizeStoredCertToBase64(
+                toByteArray(existing.getObjectAttribute(Constants.LdapField.G_CERT)));
+        addDiffIfChanged(mods, Constants.LdapField.G_CERT, bdoGCert, existingGCert);
+
+        if (mods.isEmpty()) {
+            logger.debug("No difference detected for WGD user '{}'", LogUtils.sanitize(smtp));
+            return true;
+        }
+
+        for (ModificationItem mod : mods) {
+            String field = mod.getAttribute().getID();
+            String currentVal = extractAttrStringValue(mod.getAttribute());
+            String beforeVal = toCleanString(existing.getStringAttribute(field));
+            logger.info("WGD field changed for user '{}' (DN='{}'): field='{}', before='{}', current='{}'",
+                    LogUtils.sanitize(smtp),
+                    LogUtils.sanitize(dn),
+                    LogUtils.sanitize(field),
+                    LogUtils.redactIfSensitive(field, beforeVal),
+                    LogUtils.redactIfSensitive(field, currentVal));
+        }
+
+        // Preserve existing WGD memberOf attribute if present
+        String[] existingMemberOf = existing.getStringAttributes(Constants.LdapField.MEMBER_OF);
+        if (existingMemberOf != null) {
+            List<String> cleanMemberOf = cleanMultiValuedList(Arrays.asList(existingMemberOf));
+            if (!cleanMemberOf.isEmpty()) {
+                BasicAttribute memberOfAttr = new BasicAttribute(Constants.LdapField.MEMBER_OF);
+                cleanMemberOf.forEach(memberOfAttr::add);
+                mods.add(new ModificationItem(DirContext.REPLACE_ATTRIBUTE, memberOfAttr));
+            }
+        }
+
+        mods.add(new ModificationItem(DirContext.REPLACE_ATTRIBUTE,
+                new BasicAttribute(Constants.LdapField.WHEN_CHANGED, LDAP_TIMESTAMP_FORMAT.format(Instant.now()))));
+
+        logger.debug("Prepared {} WGD user modification(s) for DN='{}', dryRun={}",
+                mods.size(), LogUtils.sanitize(dn), executionDryrun);
+
+        if (executionDryrun) {
+            logger.debug("[DryRun] Skipping LDAP modifyAttributes for WGD user DN='{}'", LogUtils.sanitize(dn));
+            return true;
+        }
+
+        try {
+            ldapTemplate.modifyAttributes(dn, mods.toArray(new ModificationItem[0]));
+            return true;
+        } catch (Exception e) {
+            logger.error("Failed to update WGD user '{}': {}", LogUtils.sanitize(dn), e.getMessage(), e);
+            return false;
+        }
+    }
+
+    private byte[] toByteArray(Object raw) {
+        if (raw instanceof byte[]) {
+            return (byte[]) raw;
+        }
+        if (raw instanceof String) {
+            return ((String) raw).getBytes(StandardCharsets.UTF_8);
+        }
+        return null;
     }
 
     protected boolean updateCMMPDIUser(CMMPExchangeLdapUser exchangeUser) {
@@ -456,17 +613,45 @@ public class CMMPDILdapUserService {
                 srcCertBase64,
                 normalizeStoredCertToBase64(cmmpdiUser.getgCert()));
 
+        // Step 1-2: If no attribute difference was detected, skip target LDAP read/update.
         if (mods.isEmpty()) {
             logger.info("No difference is detected for user object '{}'", LogUtils.sanitize(exchangeUser.getMail()));
             return;
         }
 
-        logger.debug("Prepared {} attribute modification(s) for DN='{}', dryRun={}",
-                mods.size(), LogUtils.sanitize(dn), executionDryrun);
+        // Step 5: Log what fields have been changed (before = CMMP-DI, current = CMMP Exchange).
+        for (ModificationItem mod : mods) {
+            String field = mod.getAttribute().getID();
+            String currentVal = extractAttrStringValue(mod.getAttribute());
+            String beforeVal = getTargetFieldValue(cmmpdiUser, field);
+            logger.info("Field changed for user '{}' (DN='{}'): field='{}', before='{}', current='{}'",
+                    LogUtils.sanitize(cmmpdiUser.getEmail()),
+                    LogUtils.sanitize(dn),
+                    LogUtils.sanitize(field),
+                    LogUtils.redactIfSensitive(field, beforeVal),
+                    LogUtils.redactIfSensitive(field, currentVal));
+        }
+
+        // Step 3-4: Read the target image's memberOf field from target LDAP and include it
+        // in the modification payload so existing target group memberships are preserved.
+        List<String> targetMemberOf = readTargetMemberOf(dn, cmmpdiUser);
+        if (!targetMemberOf.isEmpty()) {
+            BasicAttribute memberOfAttr = new BasicAttribute(Constants.LdapField.MEMBER_OF);
+            for (String groupDn : targetMemberOf) {
+                memberOfAttr.add(groupDn);
+            }
+            mods.add(new ModificationItem(DirContext.REPLACE_ATTRIBUTE, memberOfAttr));
+            logger.debug("Preserving {} target memberOf value(s) for DN='{}'",
+                    targetMemberOf.size(), LogUtils.sanitize(dn));
+        }
 
         mods.add(new ModificationItem(DirContext.REPLACE_ATTRIBUTE,
                 new BasicAttribute(Constants.LdapField.WHEN_CHANGED, LDAP_TIMESTAMP_FORMAT.format(Instant.now()))));
 
+        logger.debug("Prepared {} attribute modification(s) for DN='{}', dryRun={}",
+                mods.size(), LogUtils.sanitize(dn), executionDryrun);
+
+        // Step 6: Execute LDAP update on target CMMP-DI LDAP.
         if (executionDryrun) {
             logger.debug("[DryRun] Skipping LDAP modifyAttributes for DN='{}'", LogUtils.sanitize(dn));
         } else {
@@ -714,6 +899,74 @@ public class CMMPDILdapUserService {
                 ? new BasicAttribute(fieldName)
                 : new BasicAttribute(fieldName, srcVal);
         mods.add(new ModificationItem(DirContext.REPLACE_ATTRIBUTE, attribute));
+    }
+
+    private List<String> readTargetMemberOf(Name dn, CMMPDILdapUser fallbackUser) {
+        try {
+            DirContextOperations targetEntry = ldapTemplate.lookupContext(dn);
+            if (targetEntry != null) {
+                String[] attrs = targetEntry.getStringAttributes(Constants.LdapField.MEMBER_OF);
+                if (attrs != null) {
+                    return cleanMultiValuedList(Arrays.asList(attrs));
+                }
+            }
+        } catch (Exception e) {
+            logger.warn("Could not lookup target memberOf for DN '{}': {}",
+                    LogUtils.sanitize(dn), e.getMessage());
+        }
+        return cleanMultiValuedList(fallbackUser.getMemberOf());
+    }
+
+    private String extractAttrStringValue(Attribute attr) {
+        try {
+            Object val = attr.get();
+            return val != null ? val.toString() : "";
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private String getTargetFieldValue(CMMPDILdapUser target, String fieldName) {
+        if (Constants.LdapField.DISPLAY_NAME.equals(fieldName)) return toCleanString(target.getDisplayName());
+        if (Constants.LdapField.TITLE.equals(fieldName)) return toCleanString(target.getTitle());
+        if (Constants.LdapField.SN.equals(fieldName)) return toCleanString(target.getSurname());
+        if (Constants.LdapField.GIVEN_NAME.equals(fieldName)) return toCleanString(target.getFirstName());
+        if (Constants.LdapField.TELEPHONE_NUMBER.equals(fieldName)) return toCleanString(target.getTelephoneNumber());
+        if (Constants.LdapField.PHYSICAL_DELIVERY_OFFICE_NAME.equals(fieldName)) return toCleanString(target.getPhysicalDeliveryOfficeName());
+        if (Constants.LdapField.DESCRIPTION.equals(fieldName)) return toCleanString(target.getDescription());
+        if (Constants.LdapField.DEPARTMENT.equals(fieldName)) return toCleanString(target.getDepartment());
+        if (Constants.LdapField.POST_OFFICE_BOX.equals(fieldName)) return toCleanString(target.getPostOfficeBox());
+        if (Constants.LdapField.HOME_PHONE.equals(fieldName)) return toCleanString(target.getHomePhone());
+        if (Constants.LdapField.PAGER.equals(fieldName)) return toCleanString(target.getPager());
+        if (Constants.LdapField.WWW_HOME_PAGE.equals(fieldName)) return toCleanString(target.getwWWHomePage());
+        if (Constants.LdapField.COUNTRY_CODE.equals(fieldName)) return toCleanString(target.getCountryCode());
+        if (Constants.LdapField.PROXY_ADDRESSES.equals(fieldName)) return normalizeProxyAddressesString(target.getProxyAddresses());
+        if (Constants.LdapField.EXTENSION_ATTRIBUTE_1.equals(fieldName)) return toCleanString(target.getExtensionAttribute1());
+        if (Constants.LdapField.EXTENSION_ATTRIBUTE_3.equals(fieldName)) return toCleanString(target.getExtensionAttribute3());
+        if (Constants.LdapField.EXTENSION_ATTRIBUTE_4.equals(fieldName)) return toCleanString(target.getExtensionAttribute4());
+        if (Constants.LdapField.EXTENSION_ATTRIBUTE_5.equals(fieldName)) return toCleanString(target.getExtensionAttribute5());
+        if (Constants.LdapField.EXTENSION_ATTRIBUTE_7.equals(fieldName)) return toCleanString(target.getExtensionAttribute7());
+        if (Constants.LdapField.EXTENSION_ATTRIBUTE_10.equals(fieldName)) return toCleanString(target.getExtensionAttribute10());
+        if (Constants.LdapField.EXTENSION_ATTRIBUTE_11.equals(fieldName)) return toCleanString(target.getExtensionAttribute11());
+        if (Constants.LdapField.EXTENSION_ATTRIBUTE_12.equals(fieldName)) return toCleanString(target.getExtensionAttribute12());
+        if (Constants.LdapField.HIDE_FROM_ADDRESS_LISTS.equals(fieldName)) return toCleanString(target.getHideFromAddressLists());
+        if (Constants.LdapField.USER_CERT.equals(fieldName)) return normalizeStoredCertToBase64(target.getUserCert());
+        if (Constants.LdapField.G_CERT.equals(fieldName)) return normalizeStoredCertToBase64(target.getgCert());
+        return "";
+    }
+
+    private List<String> cleanMultiValuedList(List<String> values) {
+        if (values == null || values.isEmpty()) {
+            return Collections.emptyList();
+        }
+        Set<String> unique = new LinkedHashSet<>();
+        for (String v : values) {
+            String trimmed = StringUtils.trimToNull(v);
+            if (trimmed != null) {
+                unique.add(trimmed);
+            }
+        }
+        return new ArrayList<>(unique);
     }
 
     private void setAttributeIfNotBlank(DirContextAdapter context, String fieldName, String value) {

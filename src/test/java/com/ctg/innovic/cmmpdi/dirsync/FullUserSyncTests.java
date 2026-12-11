@@ -323,4 +323,56 @@ class FullUserSyncTests {
         assertFalse(liveService.deleteCMMPDIBDOUser(diNative));
         verifyNoInteractions(cmmpdiLdapQueryService);
     }
+<<<<<<< HEAD
+=======
+
+    @Test
+    void updateReadsAndPreservesTargetMemberOfWhenAttributesChange() throws Exception {
+        CMMPDILdapUserService service = new CMMPDILdapUserService(
+                false, ldapTemplate, cmmpdiLdapCacheService, cmmpdiLdapQueryService);
+
+        CMMPExchangeLdapUser exchangeUser = new CMMPExchangeLdapUser();
+        exchangeUser.setMail("alice.chan@example.com");
+        exchangeUser.setTitle("Senior Engineer");
+        // Source memberOf should NOT overwrite target memberOf
+        exchangeUser.setMemberOf(List.of("CN=SourceOnlyGroup,OU=Groups,OU=CMMPBDOs"));
+
+        LdapName targetDn = new LdapName("cn=alice.chan,ou=User,ou=UATBDOD,ou=BDO,ou=CMMPDI-BDOs");
+        CMMPDILdapUser diUser = new CMMPDILdapUser();
+        diUser.setDn(targetDn);
+        diUser.setEmail("alice.chan@example.com");
+        diUser.setTitle("Engineer");
+        diUser.setExtensionAttribute3("3");
+
+        org.springframework.ldap.core.DirContextOperations targetCtx =
+                mock(org.springframework.ldap.core.DirContextOperations.class);
+        when(targetCtx.getStringAttributes("memberOf")).thenReturn(new String[]{
+                "cn=TargetGroup1,ou=Group,ou=UATBDOD,ou=BDO,ou=CMMPDI-BDOs",
+                "cn=TargetGroup2,ou=Group,ou=UATBDOD,ou=BDO,ou=CMMPDI-BDOs"
+        });
+        when(ldapTemplate.lookupContext(targetDn)).thenReturn(targetCtx);
+        when(cmmpdiLdapCacheService.getCMMPDIUserDnBySMTP("alice.chan@example.com")).thenReturn(diUser);
+
+        assertTrue(service.createOrUpdateCMMPDIUser(exchangeUser));
+
+        ArgumentCaptor<javax.naming.directory.ModificationItem[]> modsCaptor =
+                ArgumentCaptor.forClass(javax.naming.directory.ModificationItem[].class);
+        verify(ldapTemplate).lookupContext(targetDn);
+        verify(ldapTemplate).modifyAttributes(eq(targetDn), modsCaptor.capture());
+
+        javax.naming.directory.ModificationItem titleMod = java.util.Arrays.stream(modsCaptor.getValue())
+                .filter(m -> "title".equals(m.getAttribute().getID()))
+                .findFirst()
+                .orElseThrow();
+        assertEquals("Senior Engineer", titleMod.getAttribute().get());
+
+        javax.naming.directory.ModificationItem memberOfMod = java.util.Arrays.stream(modsCaptor.getValue())
+                .filter(m -> "memberOf".equals(m.getAttribute().getID()))
+                .findFirst()
+                .orElseThrow();
+        assertEquals(2, memberOfMod.getAttribute().size());
+        assertEquals("cn=TargetGroup1,ou=Group,ou=UATBDOD,ou=BDO,ou=CMMPDI-BDOs", memberOfMod.getAttribute().get(0));
+        assertEquals("cn=TargetGroup2,ou=Group,ou=UATBDOD,ou=BDO,ou=CMMPDI-BDOs", memberOfMod.getAttribute().get(1));
+    }
+>>>>>>> ed02121b419752657d0e4e761bfb10a4daf53c74
 }

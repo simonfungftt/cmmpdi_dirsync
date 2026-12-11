@@ -184,10 +184,10 @@ public final class CMMPExchangeLdapGroup {
     }
 
     public String getMsExchHideFromAddressLists() {
-        if ("false".equalsIgnoreCase(msExchHideFromAddressLists)) {
-            return "FALSE";
+        if (msExchHideFromAddressLists != null && "true".equalsIgnoreCase(msExchHideFromAddressLists.trim())) {
+            return "TRUE";
         }
-        return "TRUE";
+        return "FALSE";
     }
 
     public void setMsExchHideFromAddressLists(String msExchHideFromAddressLists) {

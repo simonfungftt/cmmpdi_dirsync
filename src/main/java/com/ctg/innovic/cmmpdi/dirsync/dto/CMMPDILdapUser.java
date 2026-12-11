@@ -15,6 +15,7 @@ import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
 import java.time.temporal.ChronoField;
+import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 
@@ -102,6 +103,9 @@ public final class CMMPDILdapUser {
 
     @Attribute(name = "wWWHomePage")
     private String wWWHomePage;
+
+    @Attribute(name = "memberOf")
+    private List<String> memberOf;
 
     // --- Security & Certificates ---
 
@@ -377,6 +381,14 @@ public final class CMMPDILdapUser {
 
     public void setwWWHomePage(String wWWHomePage) {
         this.wWWHomePage = wWWHomePage;
+    }
+
+    public List<String> getMemberOf() {
+        return memberOf;
+    }
+
+    public void setMemberOf(List<String> memberOf) {
+        this.memberOf = memberOf;
     }
 
     public String getPassword() {

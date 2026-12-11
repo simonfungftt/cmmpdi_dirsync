@@ -125,9 +125,9 @@ public class CMMPDILdapQueryService {
         String _logMessage = String.format("LDAP Base DN: %s, filter: %s", _query.base(), _query.filter());
         logger.log(Level.DEBUG, _logMessage);
 
-        List<CMMPDILdapGroup> _result = ldapTemplate.find(_query, CMMPDILdapGroup.class);
+        List<CMMPDILdapGroup> _result = LdapPagingUtils.findAllPaged(ldapTemplate, _query, CMMPDILdapGroup.class);
 
-        _logMessage = String.format("%6d user object fetched", _result.size());
+        _logMessage = String.format("%6d group object fetched", _result.size());
         logger.log(Level.DEBUG, _logMessage);
 
         return _result;

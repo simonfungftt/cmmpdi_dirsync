@@ -125,6 +125,29 @@ public class CMMPDILdapCacheService {
         }
     }
 
+    public void addGroupCache(String smtp) {
+        String key = normalizeEmail(smtp);
+        if (key == null) {
+            return;
+        }
+        List<CMMPDILdapGroup> groups = ldapQueryService.findGroupByEmail(key);
+        if (CollectionUtils.isNotEmpty(groups)) {
+            addGroupCache(groups.get(0));
+        }
+    }
+
+    public void addGroupCache(CMMPDILdapGroup group) {
+        if (group == null) {
+            return;
+        }
+        String key = normalizeEmail(group.getEmail());
+        if (key != null) {
+            cmmpdiGroupSMTP2DnMap.put(key, group);
+            logger.debug("Updated BDO group cache for smtp='{}', dn='{}'",
+                    LogUtils.sanitize(key), LogUtils.sanitize(group.getDn()));
+        }
+    }
+
     public void removeGroupCache(CMMPDILdapGroup group) {
         if (group == null) {
             return;

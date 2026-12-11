@@ -189,35 +189,41 @@ public class FullSyncCMMP2CMMPDIRunner implements ApplicationRunner {
                 }
 
                 // Step 2d: Delete CMMP-DI users whose SMTP no longer exists in source Exchange OU.
-                // DI-native accounts (extensionAttribute3 outside [0..3]) are preserved.
-                Set<String> _onlyExistsInNLSMTPSet = this.findDiffInUserSets(_exUsers, _ningtonUsers, ACTION_EXISTS_IN_NL_ONLY);
-                logger.debug("{} records found to exist in CMMP-DI only (delete candidates) for OU '{}'",
-                        _onlyExistsInNLSMTPSet.size(), LogUtils.sanitize(_userOU));
+                // Outage guard: if source returns 0 users while CMMP-DI is non-empty, skip deletion.
+                // DI-native accounts (extensionAttribute3 outside [0..3]) are always preserved.
+                if (_exUsers.isEmpty() && !_ningtonUsers.isEmpty()) {
+                    logger.error("Outage guard triggered for OU '{}': source Exchange returned 0 users while CMMP-DI has {} users; skipping deletion.",
+                            LogUtils.sanitize(_userOU), _ningtonUsers.size());
+                } else {
+                    Set<String> _onlyExistsInNLSMTPSet = this.findDiffInUserSets(_exUsers, _ningtonUsers, ACTION_EXISTS_IN_NL_ONLY);
+                    logger.debug("{} records found to exist in CMMP-DI only (delete candidates) for OU '{}'",
+                            _onlyExistsInNLSMTPSet.size(), LogUtils.sanitize(_userOU));
 
-                for ( CMMPDILdapUser _eachUser : _ningtonUsers ) {
-                    String _userSmtp = StringUtils.trimToEmpty(_eachUser.getEmail()).toLowerCase(Locale.ROOT);
-                    if ( _onlyExistsInNLSMTPSet.contains( _userSmtp ) ) {
-                        if (!isManagedExchangeSyncUser(_eachUser)) {
-                            logger.debug("Preserving DI-native user smtp='{}' (DN='{}', extensionAttribute3='{}')",
+                    for ( CMMPDILdapUser _eachUser : _ningtonUsers ) {
+                        String _userSmtp = StringUtils.trimToEmpty(_eachUser.getEmail()).toLowerCase(Locale.ROOT);
+                        if ( _onlyExistsInNLSMTPSet.contains( _userSmtp ) ) {
+                            if (!isManagedExchangeSyncUser(_eachUser)) {
+                                logger.debug("Preserving DI-native user smtp='{}' (DN='{}', extensionAttribute3='{}')",
+                                        LogUtils.sanitize(_userSmtp),
+                                        LogUtils.sanitize(_eachUser.getDn()),
+                                        LogUtils.sanitize(_eachUser.getExtensionAttribute3()));
+                                continue;
+                            }
+                            logger.debug("Deleting CMMP-DI user smtp='{}' (DN='{}') absent from Exchange OU '{}'",
                                     LogUtils.sanitize(_userSmtp),
                                     LogUtils.sanitize(_eachUser.getDn()),
-                                    LogUtils.sanitize(_eachUser.getExtensionAttribute3()));
-                            continue;
-                        }
-                        logger.debug("Deleting CMMP-DI user smtp='{}' (DN='{}') absent from Exchange OU '{}'",
-                                LogUtils.sanitize(_userSmtp),
-                                LogUtils.sanitize(_eachUser.getDn()),
-                                LogUtils.sanitize(_userOU));
-                        try {
-                            if (ningtonLdapUserService.deleteCMMPDIBDOUser(_eachUser)) {
-                                ouDeleted++;
-                            } else {
+                                    LogUtils.sanitize(_userOU));
+                            try {
+                                if (ningtonLdapUserService.deleteCMMPDIBDOUser(_eachUser)) {
+                                    ouDeleted++;
+                                } else {
+                                    ouFailed++;
+                                }
+                            } catch (Exception e) {
                                 ouFailed++;
+                                logger.error("Failed to delete user {} (DN={}): {}",
+                                        LogUtils.sanitize(_userSmtp), LogUtils.sanitize(_eachUser.getDn()), e.getMessage(), e);
                             }
-                        } catch (Exception e) {
-                            ouFailed++;
-                            logger.error("Failed to delete user {} (DN={}): {}",
-                                    LogUtils.sanitize(_userSmtp), LogUtils.sanitize(_eachUser.getDn()), e.getMessage(), e);
                         }
                     }
                 }
@@ -244,19 +250,29 @@ public class FullSyncCMMP2CMMPDIRunner implements ApplicationRunner {
             logger.log(Level.INFO, _logMessage);
             logger.debug("Full group sync configured base OUs: {}", propertiesCmmpSync.getBases().size());
 
-            /**
-             * This process is to read CMMP LDAP information (by OU), and write into same OU
+            /*
+             * Step 1: Pre-load CMMP-DI BDO users/groups (SMTP -> target DN) and
+             * Exchange users/groups (source DN -> SMTP) for 2-hop member translation.
              */
             cmmpdiLdapCacheService.initCMMPDIBDO();
-
             this.exchangeCacheService.initDN2SMTP();
 
+            int totalScanned = 0;
+            int totalCreated = 0;
+            int totalUpdated = 0;
+            int totalDeleted = 0;
+            int totalFailed = 0;
+
+            List<CMMPExchangeLdapGroup> allExchangeGroupsForPass2 = new ArrayList<>();
+            Set<String> newlyCreatedGroupSmtps = new LinkedHashSet<>();
+
+            /*
+             * Pass 1: Per OU, delete groups removed from Exchange and create missing groups
+             * (registering each newly created group in cmmpdiLdapCacheService).
+             */
             for (String _ou : propertiesCmmpSync.getBases() ) {
 
-                // As base OU does not contains the User OU, so add it
                 String _groupOU = "OU=Groups," + _ou;
-
-                // Translate the CMMP OU into CMMP-DI as well
                 String _cmmpDIGroupOU = convertDnFromCMMP2CMMPDI(_groupOU);
 
                 _logMessage
@@ -272,29 +288,110 @@ public class FullSyncCMMP2CMMPDIRunner implements ApplicationRunner {
                 logger.debug("Fetched groups for OU '{}': exchangeCount={}, cmmpdiCount={}",
                         LogUtils.sanitize(_groupOU), _exGroups.size(), _ningtonGroups.size());
 
-                // Find not exists
-                List<String> _onlyExistsInExSMTPList = this.findDiffInGroupLists(_exGroups, _ningtonGroups, ACTION_EXISTS_IN_EX_ONLY);
-                logger.debug("{} group records found to exist in Exchange only for OU '{}'",
-                        _onlyExistsInExSMTPList.size(), LogUtils.sanitize(_groupOU));
+                totalScanned += _exGroups.size();
 
                 int ouCreated = 0;
+                int ouDeleted = 0;
+                int ouFailed = 0;
+
+                // Pass 1a: Delete CMMP-DI groups no longer present in Exchange OU
+                // Outage guard: if source returns 0 groups while CMMP-DI is non-empty, skip deletion.
+                if (_exGroups.isEmpty() && !_ningtonGroups.isEmpty()) {
+                    logger.error("Outage guard triggered for group OU '{}': source Exchange returned 0 groups while CMMP-DI has {} groups; skipping deletion.",
+                            LogUtils.sanitize(_groupOU), _ningtonGroups.size());
+                } else {
+                    Set<String> _onlyExistsInNLSMTPSet = this.findDiffInGroupSets(_exGroups, _ningtonGroups, ACTION_EXISTS_IN_NL_ONLY);
+                    logger.debug("{} group records found to exist in CMMP-DI only (delete candidates) for OU '{}'",
+                            _onlyExistsInNLSMTPSet.size(), LogUtils.sanitize(_groupOU));
+
+                    for ( CMMPDILdapGroup _eachGroup : _ningtonGroups ) {
+                        String _groupSmtp = StringUtils.trimToEmpty(_eachGroup.getEmail()).toLowerCase(Locale.ROOT);
+                        if ( _onlyExistsInNLSMTPSet.contains( _groupSmtp ) ) {
+                            logger.debug("Deleting CMMP-DI group smtp='{}' (DN='{}') absent from Exchange OU '{}'",
+                                    LogUtils.sanitize(_groupSmtp), LogUtils.sanitize(_eachGroup.getDn()), LogUtils.sanitize(_groupOU));
+                            try {
+                                if (this.ningtonLdapGroupService.deleteCMMPDIBDOGroup(_eachGroup)) {
+                                    ouDeleted++;
+                                } else {
+                                    ouFailed++;
+                                }
+                            } catch (Exception e) {
+                                ouFailed++;
+                                logger.error("Failed to delete group {} (DN={}): {}",
+                                        LogUtils.sanitize(_groupSmtp), LogUtils.sanitize(_eachGroup.getDn()), e.getMessage(), e);
+                            }
+                        }
+                    }
+                }
+
+                // Pass 1b: Create groups present in Exchange only
+                Set<String> _onlyExistsInExSMTPSet = this.findDiffInGroupSets(_exGroups, _ningtonGroups, ACTION_EXISTS_IN_EX_ONLY);
+                logger.debug("{} group records found to exist in Exchange only (create candidates) for OU '{}'",
+                        _onlyExistsInExSMTPSet.size(), LogUtils.sanitize(_groupOU));
+
                 for ( CMMPExchangeLdapGroup _eachGroup : _exGroups ) {
 
                     String _groupSmtp = StringUtils.trimToEmpty(_eachGroup.getMail()).toLowerCase(Locale.ROOT);
 
-                    if ( _onlyExistsInExSMTPList.contains( _groupSmtp ) ) {
+                    if ( _onlyExistsInExSMTPSet.contains( _groupSmtp ) ) {
 
                         logger.debug("Creating mail group smtp='{}' under OU '{}'",
                                 LogUtils.sanitize(_groupSmtp), LogUtils.sanitize(_cmmpDIGroupOU));
 
-                        if (this.ningtonLdapGroupService.createCMMPDIGroup(_eachGroup)) {
-                            ouCreated++;
+                        try {
+                            if (this.ningtonLdapGroupService.createOrUpdateCMMPDIGroup(_eachGroup)) {
+                                ouCreated++;
+                                newlyCreatedGroupSmtps.add(_groupSmtp);
+                            } else {
+                                ouFailed++;
+                            }
+                        } catch (Exception e) {
+                            ouFailed++;
+                            logger.error("Failed to create group {} (DN={}): {}",
+                                    LogUtils.sanitize(_groupSmtp), LogUtils.sanitize(_eachGroup.getDn()), e.getMessage(), e);
                         }
                     }
                 }
-                logger.debug("Finished group OU '{}': created={}", LogUtils.sanitize(_groupOU), ouCreated);
+
+                allExchangeGroupsForPass2.addAll(_exGroups);
+                totalCreated += ouCreated;
+                totalDeleted += ouDeleted;
+                totalFailed += ouFailed;
+
+                logger.info("Finished Pass 1 for group OU {}: scanned={}, created={}, deleted={}, failed={}",
+                        LogUtils.sanitize(_groupOU), _exGroups.size(), ouCreated, ouDeleted, ouFailed);
             }
-            logger.debug("Completed full directory sync (group) in {} ms", System.currentTimeMillis() - startMs);
+
+            /*
+             * Pass 2: Now that all new groups exist in cmmpdiLdapCacheService, sync attributes
+             * and memberships for all Exchange groups (resolving nested group-in-group members).
+             */
+            logger.debug("Starting Pass 2 (attribute & nested membership sync) for {} Exchange group(s)",
+                    allExchangeGroupsForPass2.size());
+
+            for ( CMMPExchangeLdapGroup _eachGroup : allExchangeGroupsForPass2 ) {
+                String _groupSmtp = StringUtils.trimToEmpty(_eachGroup.getMail()).toLowerCase(Locale.ROOT);
+                if ( _groupSmtp.isEmpty() ) {
+                    continue;
+                }
+                boolean wasCreatedInPass1 = newlyCreatedGroupSmtps.contains(_groupSmtp);
+                try {
+                    if (this.ningtonLdapGroupService.createOrUpdateCMMPDIGroup(_eachGroup)) {
+                        if (!wasCreatedInPass1) {
+                            totalUpdated++;
+                        }
+                    } else {
+                        totalFailed++;
+                    }
+                } catch (Exception e) {
+                    totalFailed++;
+                    logger.error("Failed to update group {} (DN={}) in Pass 2: {}",
+                            LogUtils.sanitize(_groupSmtp), LogUtils.sanitize(_eachGroup.getDn()), e.getMessage(), e);
+                }
+            }
+
+            logger.info("Completed full directory sync (group): totalScanned={}, totalCreated={}, totalUpdated={}, totalDeleted={}, totalFailed={}, elapsedMs={}",
+                    totalScanned, totalCreated, totalUpdated, totalDeleted, totalFailed, System.currentTimeMillis() - startMs);
         }
     }
 
@@ -340,58 +437,44 @@ public class FullSyncCMMP2CMMPDIRunner implements ApplicationRunner {
     }
 
 
-    private List<String> findDiffInGroupLists(List<CMMPExchangeLdapGroup> pExGroups, List<CMMPDILdapGroup> pNingtoGroups, int pAction) {
+    private Set<String> findDiffInGroupSets(List<CMMPExchangeLdapGroup> pExGroups, List<CMMPDILdapGroup> pNingtonGroups, int pAction) {
 
-        Set<String> _exList = new LinkedHashSet<>();
-        Set<String> _ntist = new LinkedHashSet();
+        Set<String> _exSet = new LinkedHashSet<>();
+        Set<String> _ntSet = new LinkedHashSet<>();
 
-        List<String> _result = new ArrayList<>();
+        for ( CMMPExchangeLdapGroup _exGroup : pExGroups ) {
 
-        for ( CMMPExchangeLdapGroup _exUser : pExGroups ) {
-
-            String _buffer = StringUtils.trimToEmpty(_exUser.getMail()).toLowerCase();
+            String _buffer = StringUtils.trimToEmpty(_exGroup.getMail()).toLowerCase(Locale.ROOT);
             if (StringUtils.isNotEmpty(_buffer)) {
-                _exList.add(_buffer);
+                _exSet.add(_buffer);
             }
         }
 
-        for ( CMMPDILdapGroup _ntUser : pNingtoGroups ) {
+        for ( CMMPDILdapGroup _ntGroup : pNingtonGroups ) {
 
-            String _buffer = StringUtils.trimToEmpty(_ntUser.getEmail()).toLowerCase();
+            String _buffer = StringUtils.trimToEmpty(_ntGroup.getEmail()).toLowerCase(Locale.ROOT);
             if (StringUtils.isNotEmpty(_buffer)) {
-                _ntist.add(_buffer);
+                _ntSet.add(_buffer);
             }
         }
 
         if ( pAction == ACTION_EXISTS_IN_EX_ONLY ) {
-
-            // 2. Find values only in ex-list but not in nt-list
-            Set<String> diffSet = new LinkedHashSet<>(_exList);
-            diffSet.removeAll(_ntist);
-
-            // Convert back to List if required by subsequent method signatures
-            _result = new ArrayList<>(diffSet);
+            Set<String> diffSet = new LinkedHashSet<>(_exSet);
+            diffSet.removeAll(_ntSet);
+            return diffSet;
         }
         else if ( pAction == ACTION_EXISTS_IN_NL_ONLY ) {
-
-            // 2. Find values only in ex-list but not in nt-list
-            Set<String> diffSet = new LinkedHashSet<>(_ntist);
-            diffSet.removeAll(_exList);
-
-            // Convert back to List if required by subsequent method signatures
-            _result = new ArrayList<>(diffSet);
+            Set<String> diffSet = new LinkedHashSet<>(_ntSet);
+            diffSet.removeAll(_exSet);
+            return diffSet;
         }
         else if ( pAction == ACTION_BOTH_EXISTS ) {
-
-            // 2. Find values only in ex-list but not in nt-list
-            Set<String> intersectionSet = new LinkedHashSet<>(_ntist);
-            intersectionSet.retainAll(_exList);
-
-            // Convert back to List if required by subsequent method signatures
-            _result = new ArrayList<>(intersectionSet);
+            Set<String> intersectionSet = new LinkedHashSet<>(_ntSet);
+            intersectionSet.retainAll(_exSet);
+            return intersectionSet;
         }
 
-        return _result;
+        return new LinkedHashSet<>();
     }
 
     /**

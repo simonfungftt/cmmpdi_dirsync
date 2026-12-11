@@ -23,7 +23,7 @@ public class DataSyncManager {
 
     private static final Path STATE_FILE = Paths.get("data_sync_state.txt");
     private static final Instant DEFAULT_INITIAL_START = Instant.parse("2026-01-01T00:00:00Z");
-    private static final String LOG_INSTANT_FORMAT = "yyyy-MM-DD'T'hh:mm:ss";
+    private static final String LOG_INSTANT_FORMAT = "yyyy-MM-dd'T'HH:mm:ss";
 
 
     public Instant getLastSyncTime() {

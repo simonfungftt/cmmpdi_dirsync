@@ -31,3 +31,9 @@ build/
 
 ### VS Code ###
 .vscode/
+
+### Runtime artifacts ###
+logs/
+debug/
+backupdata/
+data_sync_state.txt

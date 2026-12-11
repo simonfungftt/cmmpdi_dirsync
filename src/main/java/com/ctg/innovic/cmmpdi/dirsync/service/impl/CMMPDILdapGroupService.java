@@ -5,6 +5,7 @@ import com.ctg.innovic.cmmpdi.dirsync.dto.CMMPDILdapUser;
 import com.ctg.innovic.cmmpdi.dirsync.dto.CMMPExchangeLdapGroup;
 import com.ctg.innovic.cmmpdi.dirsync.exception.DirSyncApplicationException;
 import com.ctg.innovic.cmmpdi.dirsync.utils.Constants;
+import com.ctg.innovic.cmmpdi.dirsync.utils.LdapPagingUtils;
 import com.ctg.innovic.cmmpdi.dirsync.utils.LogUtils;
 import com.unboundid.util.NotNull;
 import org.apache.commons.lang3.StringUtils;
@@ -103,15 +104,45 @@ public class CMMPDILdapGroupService {
 
         List<CMMPDILdapGroup> result;
         try {
-            result = ldapTemplate.find(query, CMMPDILdapGroup.class);
+            result = LdapPagingUtils.findAllPaged(ldapTemplate, query, CMMPDILdapGroup.class);
         } catch (NameNotFoundException e) {
-            logger.warn("OU {} does not exist. Creating OU hierarchy.", pOU);
+            logger.warn("OU {} does not exist. Creating OU hierarchy.", LogUtils.sanitize(pOU));
             createOuHierarchyIfNotExists(pOU);
             result = Collections.emptyList();
         }
 
         logger.info("{} groups have been fetched from directory", String.format("%06d", result.size()));
         return result;
+    }
+
+    /**
+     * Deletes a CMMP-DI BDO group that no longer exists in source Exchange LDAP:
+     * respects {@code execution.dryrun=true}, backs up the entry before unbinding,
+     * and evicts it from {@link CMMPDILdapCacheService}.
+     */
+    public boolean deleteCMMPDIBDOGroup(@NotNull CMMPDILdapGroup cmmpdiGroup) {
+        logEntering();
+
+        if (StringUtils.isBlank(cmmpdiGroup.getDn())) {
+            logger.warn("Cannot delete BDO group with blank DN (email={})", LogUtils.sanitize(cmmpdiGroup.getEmail()));
+            return false;
+        }
+
+        logger.info("Going to delete BDO group object smtp='{}', DN='{}', dryRun={}",
+                LogUtils.sanitize(cmmpdiGroup.getEmail()),
+                LogUtils.sanitize(cmmpdiGroup.getDn()),
+                executionDryrun);
+
+        if (executionDryrun) {
+            logger.debug("[DryRun] Skipping BDO group deletion for DN='{}'", LogUtils.sanitize(cmmpdiGroup.getDn()));
+            return true;
+        }
+
+        boolean deleted = cmmpdiLdapQueryService.deleteCMMPDIBDOObjectByGroup(cmmpdiGroup);
+        if (deleted) {
+            cmmpdiLdapCacheService.removeGroupCache(cmmpdiGroup);
+        }
+        return deleted;
     }
 
     public boolean createOrUpdateCMMPDIGroup(@NotNull CMMPExchangeLdapGroup exchangeGroup)
@@ -221,6 +252,31 @@ public class CMMPDILdapGroupService {
                 LogUtils.sanitize(dn), members != null ? members.size() : 0, executionDryrun);
         return bindOrUpdateGroup(context, true);
     }
+
+    /**
+     * Deletes a WGD group that is no longer eligible in BDO, respecting {@code execution.dryrun}
+     * and backing up the entry before unbinding.
+     */
+    public boolean deleteWGDGroupByDN(@NotNull CMMPDILdapGroup wgdGroup) {
+        logEntering();
+
+        if (StringUtils.isBlank(wgdGroup.getDn())) {
+            logger.warn("Cannot delete WGD group with blank DN (email={})", LogUtils.sanitize(wgdGroup.getEmail()));
+            return false;
+        }
+
+        logger.info("Going to delete WGD group smtp='{}', DN='{}', dryRun={}",
+                LogUtils.sanitize(wgdGroup.getEmail()),
+                LogUtils.sanitize(wgdGroup.getDn()),
+                executionDryrun);
+
+        if (executionDryrun) {
+            logger.debug("[DryRun] Skipping WGD group deletion for DN='{}'", LogUtils.sanitize(wgdGroup.getDn()));
+            return true;
+        }
+
+        return cmmpdiLdapQueryService.deleteCMMPDIBDOObjectByGroup(wgdGroup);
+    }
 /*
     public boolean createCMMPDIGroup(@NotNull CMMPExchangeLdapGroup exchangeGroup)
             throws InvalidNameException, DirSyncApplicationException {
@@ -308,12 +364,14 @@ public class CMMPDILdapGroupService {
 
         try {
             ldapTemplate.bind(context);
+            cmmpdiLdapCacheService.addGroupCache(smtp);
             return true;
         } catch (NameNotFoundException missingParent) {
             logger.warn("Parent OU missing for '{}'; creating OU hierarchy and retrying bind.", targetDn);
             try {
                 createParentOuHierarchyIfNotExists(targetDn);
                 ldapTemplate.bind(context);
+                cmmpdiLdapCacheService.addGroupCache(smtp);
                 return true;
             } catch (NameAlreadyBoundException e) {
                 return retryUpdateAfterCollision(exchangeGroup, targetDn, smtp, cn);
