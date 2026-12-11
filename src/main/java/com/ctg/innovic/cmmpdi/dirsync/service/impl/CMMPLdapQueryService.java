@@ -183,8 +183,8 @@ public class CMMPLdapQueryService implements CMMPLdapService {
         _logMessage = String.format("LDAP Base DN: %s, filter: %s", _query.base(), _query.filter());
         logger.log(Level.DEBUG, _logMessage);
 
-        List<CMMPExchangeLdapGroup> _result = ldapTemplate.find(
-            _query, CMMPExchangeLdapGroup.class
+        List<CMMPExchangeLdapGroup> _result = LdapPagingUtils.findAllPaged(
+            ldapTemplate, _query, CMMPExchangeLdapGroup.class
         );
 
         if ( logger.isTraceEnabled() ) {

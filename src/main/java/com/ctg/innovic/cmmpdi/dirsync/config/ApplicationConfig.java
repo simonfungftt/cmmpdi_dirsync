@@ -7,7 +7,6 @@ import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
-import org.springframework.data.ldap.repository.config.EnableLdapRepositories;
 import org.springframework.ldap.core.ContextSource;
 import org.springframework.ldap.core.LdapTemplate;
 import org.springframework.ldap.core.support.LdapContextSource;
@@ -19,10 +18,6 @@ import java.util.HashMap;
 import java.util.Map;
 
 @Configuration
-@EnableLdapRepositories(
-        basePackages = "com.ctg.innovic.cmmpdi.dirsync.repro",
-        ldapTemplateRef = "cmmpdiLdapTemplate"
-)
 public class ApplicationConfig {
 
     private static final Logger logger = LogManager.getLogger(ApplicationConfig.class);

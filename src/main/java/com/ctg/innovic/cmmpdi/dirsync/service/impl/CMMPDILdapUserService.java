@@ -285,7 +285,7 @@ public class CMMPDILdapUserService {
         return bindAndCacheUser(context, user.getEmail(), false);
     }
 
-    protected boolean createWGDCMMPDIUser(@NotNull CMMPDILdapUser user) throws NamingException {
+    public boolean createWGDCMMPDIUser(@NotNull CMMPDILdapUser user) throws NamingException {
         String localPart = getLocalPart(user.getEmail());
         if (localPart == null) {
             logger.error("Cannot create WGD user: invalid or missing email '{}'", user.getEmail());
@@ -319,6 +319,162 @@ public class CMMPDILdapUserService {
 
         dumpLdifIfDebug("debug/" + cn + ".ldif", context);
         return bindAndCacheUser(context, user.getEmail(), true);
+    }
+
+    /**
+     * Updates an existing WGD user from its corresponding BDO user by diffing attributes,
+     * logging changed fields (before/current), and preserving WGD-specific attributes
+     * ({@code userAccountControl=514}, {@code acctStatus=D}, {@code ouPath}, {@code memberOf}).
+     */
+    public boolean updateWGDCMMPDIUser(@NotNull CMMPDILdapUser bdoUser) throws NamingException {
+        logEntering();
+
+        String smtp = normalizeEmail(bdoUser.getEmail());
+        String localPart = getLocalPart(smtp);
+        if (localPart == null) {
+            logger.error("Cannot update WGD user: invalid or missing email '{}'", LogUtils.sanitize(bdoUser.getEmail()));
+            return false;
+        }
+
+        String cn = "wgd_" + localPart;
+        Name dn = LdapNameBuilder.newInstance()
+                .add("OU", "CMMPDI-BDOs")
+                .add("OU", "WGD")
+                .add("OU", "User")
+                .add("cn", cn)
+                .build();
+
+        DirContextOperations existing;
+        try {
+            existing = ldapTemplate.lookupContext(dn);
+        } catch (NameNotFoundException e) {
+            logger.warn("WGD user '{}' not found during update; creating it instead.", LogUtils.sanitize(dn));
+            return createWGDCMMPDIUser(bdoUser);
+        } catch (Exception e) {
+            logger.error("Failed to lookup WGD user '{}': {}", LogUtils.sanitize(dn), e.getMessage(), e);
+            return false;
+        }
+
+        List<ModificationItem> mods = new ArrayList<>();
+
+        addDiffIfChanged(mods, Constants.LdapField.MAIL,
+                smtp, normalizeEmail(existing.getStringAttribute(Constants.LdapField.MAIL)));
+        addDiffIfChanged(mods, Constants.LdapField.SN,
+                toCleanString(bdoUser.getSurname()), toCleanString(existing.getStringAttribute(Constants.LdapField.SN)));
+        addDiffIfChanged(mods, Constants.LdapField.GIVEN_NAME,
+                toCleanString(bdoUser.getFirstName()), toCleanString(existing.getStringAttribute(Constants.LdapField.GIVEN_NAME)));
+        addDiffIfChanged(mods, Constants.LdapField.DISPLAY_NAME,
+                toCleanString(bdoUser.getDisplayName()), toCleanString(existing.getStringAttribute(Constants.LdapField.DISPLAY_NAME)));
+        addDiffIfChanged(mods, Constants.LdapField.TELEPHONE_NUMBER,
+                toCleanString(bdoUser.getTelephoneNumber()), toCleanString(existing.getStringAttribute(Constants.LdapField.TELEPHONE_NUMBER)));
+        addDiffIfChanged(mods, Constants.LdapField.TITLE,
+                toCleanString(bdoUser.getTitle()), toCleanString(existing.getStringAttribute(Constants.LdapField.TITLE)));
+        addDiffIfChanged(mods, Constants.LdapField.PHYSICAL_DELIVERY_OFFICE_NAME,
+                toCleanString(bdoUser.getPhysicalDeliveryOfficeName()),
+                toCleanString(existing.getStringAttribute(Constants.LdapField.PHYSICAL_DELIVERY_OFFICE_NAME)));
+        addDiffIfChanged(mods, Constants.LdapField.DESCRIPTION,
+                toCleanString(bdoUser.getDescription()), toCleanString(existing.getStringAttribute(Constants.LdapField.DESCRIPTION)));
+        addDiffIfChanged(mods, Constants.LdapField.DEPARTMENT,
+                toCleanString(bdoUser.getDepartment()), toCleanString(existing.getStringAttribute(Constants.LdapField.DEPARTMENT)));
+        addDiffIfChanged(mods, Constants.LdapField.POST_OFFICE_BOX,
+                toCleanString(bdoUser.getPostOfficeBox()), toCleanString(existing.getStringAttribute(Constants.LdapField.POST_OFFICE_BOX)));
+        addDiffIfChanged(mods, Constants.LdapField.HOME_PHONE,
+                toCleanString(bdoUser.getHomePhone()), toCleanString(existing.getStringAttribute(Constants.LdapField.HOME_PHONE)));
+        addDiffIfChanged(mods, Constants.LdapField.PAGER,
+                toCleanString(bdoUser.getPager()), toCleanString(existing.getStringAttribute(Constants.LdapField.PAGER)));
+        addDiffIfChanged(mods, Constants.LdapField.WWW_HOME_PAGE,
+                toCleanString(bdoUser.getwWWHomePage()), toCleanString(existing.getStringAttribute(Constants.LdapField.WWW_HOME_PAGE)));
+        addDiffIfChanged(mods, Constants.LdapField.COUNTRY_CODE,
+                toCleanString(bdoUser.getCountryCode()), toCleanString(existing.getStringAttribute(Constants.LdapField.COUNTRY_CODE)));
+        addDiffIfChanged(mods, Constants.LdapField.EXTENSION_ATTRIBUTE_1,
+                toCleanString(bdoUser.getExtensionAttribute1()), toCleanString(existing.getStringAttribute(Constants.LdapField.EXTENSION_ATTRIBUTE_1)));
+        addDiffIfChanged(mods, Constants.LdapField.EXTENSION_ATTRIBUTE_3,
+                toCleanString(bdoUser.getExtensionAttribute3()), toCleanString(existing.getStringAttribute(Constants.LdapField.EXTENSION_ATTRIBUTE_3)));
+        addDiffIfChanged(mods, Constants.LdapField.EXTENSION_ATTRIBUTE_4,
+                toCleanString(bdoUser.getExtensionAttribute4()), toCleanString(existing.getStringAttribute(Constants.LdapField.EXTENSION_ATTRIBUTE_4)));
+        addDiffIfChanged(mods, Constants.LdapField.EXTENSION_ATTRIBUTE_5,
+                toCleanString(bdoUser.getExtensionAttribute5()), toCleanString(existing.getStringAttribute(Constants.LdapField.EXTENSION_ATTRIBUTE_5)));
+        addDiffIfChanged(mods, Constants.LdapField.EXTENSION_ATTRIBUTE_7,
+                toCleanString(bdoUser.getExtensionAttribute7()), toCleanString(existing.getStringAttribute(Constants.LdapField.EXTENSION_ATTRIBUTE_7)));
+        addDiffIfChanged(mods, Constants.LdapField.EXTENSION_ATTRIBUTE_10,
+                toCleanString(bdoUser.getExtensionAttribute10()), toCleanString(existing.getStringAttribute(Constants.LdapField.EXTENSION_ATTRIBUTE_10)));
+        addDiffIfChanged(mods, Constants.LdapField.EXTENSION_ATTRIBUTE_11,
+                toCleanString(bdoUser.getExtensionAttribute11()), toCleanString(existing.getStringAttribute(Constants.LdapField.EXTENSION_ATTRIBUTE_11)));
+        addDiffIfChanged(mods, Constants.LdapField.EXTENSION_ATTRIBUTE_12,
+                toCleanString(bdoUser.getExtensionAttribute12()), toCleanString(existing.getStringAttribute(Constants.LdapField.EXTENSION_ATTRIBUTE_12)));
+        addDiffIfChanged(mods, Constants.LdapField.PROXY_ADDRESSES,
+                normalizeProxyAddressesString(bdoUser.getProxyAddresses()),
+                normalizeProxyAddressesString(existing.getStringAttribute(Constants.LdapField.PROXY_ADDRESSES)));
+        addDiffIfChanged(mods, Constants.LdapField.HIDE_FROM_ADDRESS_LISTS,
+                toCleanString(bdoUser.getHideFromAddressLists()),
+                toCleanString(existing.getStringAttribute(Constants.LdapField.HIDE_FROM_ADDRESS_LISTS)));
+
+        String bdoUserCert = normalizeStoredCertToBase64(bdoUser.getUserCert());
+        String existingUserCert = normalizeStoredCertToBase64(
+                toByteArray(existing.getObjectAttribute(Constants.LdapField.USER_CERT)));
+        addDiffIfChanged(mods, Constants.LdapField.USER_CERT, bdoUserCert, existingUserCert);
+
+        String bdoGCert = normalizeStoredCertToBase64(bdoUser.getgCert());
+        String existingGCert = normalizeStoredCertToBase64(
+                toByteArray(existing.getObjectAttribute(Constants.LdapField.G_CERT)));
+        addDiffIfChanged(mods, Constants.LdapField.G_CERT, bdoGCert, existingGCert);
+
+        if (mods.isEmpty()) {
+            logger.debug("No difference detected for WGD user '{}'", LogUtils.sanitize(smtp));
+            return true;
+        }
+
+        for (ModificationItem mod : mods) {
+            String field = mod.getAttribute().getID();
+            String currentVal = extractAttrStringValue(mod.getAttribute());
+            String beforeVal = toCleanString(existing.getStringAttribute(field));
+            logger.info("WGD field changed for user '{}' (DN='{}'): field='{}', before='{}', current='{}'",
+                    LogUtils.sanitize(smtp),
+                    LogUtils.sanitize(dn),
+                    LogUtils.sanitize(field),
+                    LogUtils.redactIfSensitive(field, beforeVal),
+                    LogUtils.redactIfSensitive(field, currentVal));
+        }
+
+        // Preserve existing WGD memberOf attribute if present
+        String[] existingMemberOf = existing.getStringAttributes(Constants.LdapField.MEMBER_OF);
+        if (existingMemberOf != null) {
+            List<String> cleanMemberOf = cleanMultiValuedList(Arrays.asList(existingMemberOf));
+            if (!cleanMemberOf.isEmpty()) {
+                BasicAttribute memberOfAttr = new BasicAttribute(Constants.LdapField.MEMBER_OF);
+                cleanMemberOf.forEach(memberOfAttr::add);
+                mods.add(new ModificationItem(DirContext.REPLACE_ATTRIBUTE, memberOfAttr));
+            }
+        }
+
+        mods.add(new ModificationItem(DirContext.REPLACE_ATTRIBUTE,
+                new BasicAttribute(Constants.LdapField.WHEN_CHANGED, LDAP_TIMESTAMP_FORMAT.format(Instant.now()))));
+
+        logger.debug("Prepared {} WGD user modification(s) for DN='{}', dryRun={}",
+                mods.size(), LogUtils.sanitize(dn), executionDryrun);
+
+        if (executionDryrun) {
+            logger.debug("[DryRun] Skipping LDAP modifyAttributes for WGD user DN='{}'", LogUtils.sanitize(dn));
+            return true;
+        }
+
+        try {
+            ldapTemplate.modifyAttributes(dn, mods.toArray(new ModificationItem[0]));
+            return true;
+        } catch (Exception e) {
+            logger.error("Failed to update WGD user '{}': {}", LogUtils.sanitize(dn), e.getMessage(), e);
+            return false;
+        }
+    }
+
+    private byte[] toByteArray(Object raw) {
+        if (raw instanceof byte[]) {
+            return (byte[]) raw;
+        }
+        if (raw instanceof String) {
+            return ((String) raw).getBytes(StandardCharsets.UTF_8);
+        }
+        return null;
     }
 
     protected boolean updateCMMPDIUser(CMMPExchangeLdapUser exchangeUser) {
