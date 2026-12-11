@@ -12,6 +12,7 @@ import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
 import java.time.temporal.ChronoField;
+import java.util.List;
 
 @Entry(objectClasses = {"top", "person", "organizationalPerson", "user"})
 public class CMMPExchangeLdapUser {
@@ -138,6 +139,9 @@ public class CMMPExchangeLdapUser {
 
     @Attribute(name = "telephoneNumber")
     private String telephoneNumber;
+
+    @Attribute(name = "memberOf")
+    private List<String> memberOf;
 
     @Attribute(name = "whenCreated", readonly = true)
     private String whenCreated;
@@ -485,5 +489,13 @@ public class CMMPExchangeLdapUser {
 
     public void setWhenChanged(String whenChanged) {
         this.whenChanged = whenChanged;
+    }
+
+    public List<String> getMemberOf() {
+        return memberOf;
+    }
+
+    public void setMemberOf(List<String> memberOf) {
+        this.memberOf = memberOf;
     }
 }

@@ -82,6 +82,7 @@ public final class Constants {
         public static final String PROXY_ADDRESSES = "proxyAddresses";
         public static final String DESCRIPTION = "description";
         public static final String MEMBER = "member";
+        public static final String MEMBER_OF = "memberOf";
         public static final String EXTENSION_ATTRIBUTE_1 = "extensionAttribute1";
         public static final String EXTENSION_ATTRIBUTE_3 = "extensionAttribute3";
         public static final String EXTENSION_ATTRIBUTE_4 = "extensionAttribute4";

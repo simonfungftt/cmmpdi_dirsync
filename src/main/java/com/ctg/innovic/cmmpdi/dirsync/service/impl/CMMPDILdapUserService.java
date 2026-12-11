@@ -51,6 +51,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
@@ -456,17 +457,45 @@ public class CMMPDILdapUserService {
                 srcCertBase64,
                 normalizeStoredCertToBase64(cmmpdiUser.getgCert()));
 
+        // Step 1-2: If no attribute difference was detected, skip target LDAP read/update.
         if (mods.isEmpty()) {
             logger.info("No difference is detected for user object '{}'", LogUtils.sanitize(exchangeUser.getMail()));
             return;
         }
 
-        logger.debug("Prepared {} attribute modification(s) for DN='{}', dryRun={}",
-                mods.size(), LogUtils.sanitize(dn), executionDryrun);
+        // Step 5: Log what fields have been changed (before = CMMP-DI, current = CMMP Exchange).
+        for (ModificationItem mod : mods) {
+            String field = mod.getAttribute().getID();
+            String currentVal = extractAttrStringValue(mod.getAttribute());
+            String beforeVal = getTargetFieldValue(cmmpdiUser, field);
+            logger.info("Field changed for user '{}' (DN='{}'): field='{}', before='{}', current='{}'",
+                    LogUtils.sanitize(cmmpdiUser.getEmail()),
+                    LogUtils.sanitize(dn),
+                    LogUtils.sanitize(field),
+                    LogUtils.redactIfSensitive(field, beforeVal),
+                    LogUtils.redactIfSensitive(field, currentVal));
+        }
+
+        // Step 3-4: Read the target image's memberOf field from target LDAP and include it
+        // in the modification payload so existing target group memberships are preserved.
+        List<String> targetMemberOf = readTargetMemberOf(dn, cmmpdiUser);
+        if (!targetMemberOf.isEmpty()) {
+            BasicAttribute memberOfAttr = new BasicAttribute(Constants.LdapField.MEMBER_OF);
+            for (String groupDn : targetMemberOf) {
+                memberOfAttr.add(groupDn);
+            }
+            mods.add(new ModificationItem(DirContext.REPLACE_ATTRIBUTE, memberOfAttr));
+            logger.debug("Preserving {} target memberOf value(s) for DN='{}'",
+                    targetMemberOf.size(), LogUtils.sanitize(dn));
+        }
 
         mods.add(new ModificationItem(DirContext.REPLACE_ATTRIBUTE,
                 new BasicAttribute(Constants.LdapField.WHEN_CHANGED, LDAP_TIMESTAMP_FORMAT.format(Instant.now()))));
 
+        logger.debug("Prepared {} attribute modification(s) for DN='{}', dryRun={}",
+                mods.size(), LogUtils.sanitize(dn), executionDryrun);
+
+        // Step 6: Execute LDAP update on target CMMP-DI LDAP.
         if (executionDryrun) {
             logger.debug("[DryRun] Skipping LDAP modifyAttributes for DN='{}'", LogUtils.sanitize(dn));
         } else {
@@ -714,6 +743,74 @@ public class CMMPDILdapUserService {
                 ? new BasicAttribute(fieldName)
                 : new BasicAttribute(fieldName, srcVal);
         mods.add(new ModificationItem(DirContext.REPLACE_ATTRIBUTE, attribute));
+    }
+
+    private List<String> readTargetMemberOf(Name dn, CMMPDILdapUser fallbackUser) {
+        try {
+            DirContextOperations targetEntry = ldapTemplate.lookupContext(dn);
+            if (targetEntry != null) {
+                String[] attrs = targetEntry.getStringAttributes(Constants.LdapField.MEMBER_OF);
+                if (attrs != null) {
+                    return cleanMultiValuedList(Arrays.asList(attrs));
+                }
+            }
+        } catch (Exception e) {
+            logger.warn("Could not lookup target memberOf for DN '{}': {}",
+                    LogUtils.sanitize(dn), e.getMessage());
+        }
+        return cleanMultiValuedList(fallbackUser.getMemberOf());
+    }
+
+    private String extractAttrStringValue(Attribute attr) {
+        try {
+            Object val = attr.get();
+            return val != null ? val.toString() : "";
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private String getTargetFieldValue(CMMPDILdapUser target, String fieldName) {
+        if (Constants.LdapField.DISPLAY_NAME.equals(fieldName)) return toCleanString(target.getDisplayName());
+        if (Constants.LdapField.TITLE.equals(fieldName)) return toCleanString(target.getTitle());
+        if (Constants.LdapField.SN.equals(fieldName)) return toCleanString(target.getSurname());
+        if (Constants.LdapField.GIVEN_NAME.equals(fieldName)) return toCleanString(target.getFirstName());
+        if (Constants.LdapField.TELEPHONE_NUMBER.equals(fieldName)) return toCleanString(target.getTelephoneNumber());
+        if (Constants.LdapField.PHYSICAL_DELIVERY_OFFICE_NAME.equals(fieldName)) return toCleanString(target.getPhysicalDeliveryOfficeName());
+        if (Constants.LdapField.DESCRIPTION.equals(fieldName)) return toCleanString(target.getDescription());
+        if (Constants.LdapField.DEPARTMENT.equals(fieldName)) return toCleanString(target.getDepartment());
+        if (Constants.LdapField.POST_OFFICE_BOX.equals(fieldName)) return toCleanString(target.getPostOfficeBox());
+        if (Constants.LdapField.HOME_PHONE.equals(fieldName)) return toCleanString(target.getHomePhone());
+        if (Constants.LdapField.PAGER.equals(fieldName)) return toCleanString(target.getPager());
+        if (Constants.LdapField.WWW_HOME_PAGE.equals(fieldName)) return toCleanString(target.getwWWHomePage());
+        if (Constants.LdapField.COUNTRY_CODE.equals(fieldName)) return toCleanString(target.getCountryCode());
+        if (Constants.LdapField.PROXY_ADDRESSES.equals(fieldName)) return normalizeProxyAddressesString(target.getProxyAddresses());
+        if (Constants.LdapField.EXTENSION_ATTRIBUTE_1.equals(fieldName)) return toCleanString(target.getExtensionAttribute1());
+        if (Constants.LdapField.EXTENSION_ATTRIBUTE_3.equals(fieldName)) return toCleanString(target.getExtensionAttribute3());
+        if (Constants.LdapField.EXTENSION_ATTRIBUTE_4.equals(fieldName)) return toCleanString(target.getExtensionAttribute4());
+        if (Constants.LdapField.EXTENSION_ATTRIBUTE_5.equals(fieldName)) return toCleanString(target.getExtensionAttribute5());
+        if (Constants.LdapField.EXTENSION_ATTRIBUTE_7.equals(fieldName)) return toCleanString(target.getExtensionAttribute7());
+        if (Constants.LdapField.EXTENSION_ATTRIBUTE_10.equals(fieldName)) return toCleanString(target.getExtensionAttribute10());
+        if (Constants.LdapField.EXTENSION_ATTRIBUTE_11.equals(fieldName)) return toCleanString(target.getExtensionAttribute11());
+        if (Constants.LdapField.EXTENSION_ATTRIBUTE_12.equals(fieldName)) return toCleanString(target.getExtensionAttribute12());
+        if (Constants.LdapField.HIDE_FROM_ADDRESS_LISTS.equals(fieldName)) return toCleanString(target.getHideFromAddressLists());
+        if (Constants.LdapField.USER_CERT.equals(fieldName)) return normalizeStoredCertToBase64(target.getUserCert());
+        if (Constants.LdapField.G_CERT.equals(fieldName)) return normalizeStoredCertToBase64(target.getgCert());
+        return "";
+    }
+
+    private List<String> cleanMultiValuedList(List<String> values) {
+        if (values == null || values.isEmpty()) {
+            return Collections.emptyList();
+        }
+        Set<String> unique = new LinkedHashSet<>();
+        for (String v : values) {
+            String trimmed = StringUtils.trimToNull(v);
+            if (trimmed != null) {
+                unique.add(trimmed);
+            }
+        }
+        return new ArrayList<>(unique);
     }
 
     private void setAttributeIfNotBlank(DirContextAdapter context, String fieldName, String value) {
