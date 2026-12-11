@@ -5,6 +5,7 @@ import com.ctg.innovic.cmmpdi.dirsync.dto.CMMPExchangeLdapUser;
 import com.ctg.innovic.cmmpdi.dirsync.service.CMMPLdapService;
 import com.ctg.innovic.cmmpdi.dirsync.utils.Constants;
 import com.ctg.innovic.cmmpdi.dirsync.utils.DataSyncManager;
+import com.ctg.innovic.cmmpdi.dirsync.utils.LdapPagingUtils;
 import com.ctg.innovic.cmmpdi.dirsync.utils.LdapTimeUtils;
 import com.ctg.innovic.cmmpdi.dirsync.utils.LogUtils;
 import com.google.gson.Gson;
@@ -123,19 +124,15 @@ public class CMMPLdapQueryService implements CMMPLdapService {
         _logMessage = String.format("LDAP Base DN: %s, filter: %s", _query.base(), _query.filter());
         logger.log(Level.DEBUG, _logMessage);
 
-        List<CMMPExchangeLdapUser> _result = ldapTemplate.find(
-            _query, CMMPExchangeLdapUser.class
+        List<CMMPExchangeLdapUser> _result = LdapPagingUtils.findAllPaged(
+            ldapTemplate, _query, CMMPExchangeLdapUser.class
         );
 
         if ( logger.isTraceEnabled() ) {
-
-            Gson gson = new Gson();
-
             int i = 0;
-
             for ( CMMPExchangeLdapUser _user : _result ) {
-                _logMessage = String.format("%6d %s", i++, gson.toJson(_user));
-                logger.log(Level.TRACE, _logMessage);
+                logger.trace("{} dn='{}', mail='{}'", i++,
+                        LogUtils.sanitize(_user.getDn()), LogUtils.sanitize(_user.getMail()));
             }
         }
 
@@ -175,7 +172,8 @@ public class CMMPLdapQueryService implements CMMPLdapService {
         // Define your target timestamp
         String formattedTime = LdapTimeUtils.toAdGeneralizedTime(pLastSyncTime);
 
-        String _logMessage = String.format("Trying to fetch CMMP group under OU %s and modified time after %s", pOU, formattedTime);
+        String _logMessage = String.format("Trying to fetch CMMP group under OU %s and modified time after %s",
+                LogUtils.sanitize(pOU), formattedTime);
         logger.log(Level.INFO, _logMessage);
 
         LdapQuery _query = LdapQueryBuilder.query()
@@ -190,14 +188,10 @@ public class CMMPLdapQueryService implements CMMPLdapService {
         );
 
         if ( logger.isTraceEnabled() ) {
-
-            Gson gson = new Gson();
-
             int i = 0;
-
             for ( CMMPExchangeLdapGroup _group : _result ) {
-                _logMessage = String.format("%6d %s", i++, gson.toJson(_group));
-                logger.log(Level.TRACE, _logMessage);
+                logger.trace("{} dn='{}', mail='{}'", i++,
+                        LogUtils.sanitize(_group.getDn()), LogUtils.sanitize(_group.getMail()));
             }
         }
 

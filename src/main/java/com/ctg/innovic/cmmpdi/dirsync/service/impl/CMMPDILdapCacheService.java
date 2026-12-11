@@ -109,6 +109,8 @@ public class CMMPDILdapCacheService {
         String key = normalizeEmail(user.getEmail());
         if (key != null) {
             cmmpdiUserSMTP2DnMap.put(key, user);
+            logger.debug("Updated BDO user cache for smtp='{}', dn='{}'",
+                    LogUtils.sanitize(key), LogUtils.sanitize(user.getDn()));
         }
     }
 
@@ -119,6 +121,7 @@ public class CMMPDILdapCacheService {
         String key = normalizeEmail(user.getEmail());
         if (key != null) {
             cmmpdiUserSMTP2DnMap.remove(key);
+            logger.debug("Removed BDO user cache for smtp='{}'", LogUtils.sanitize(key));
         }
     }
 
@@ -129,6 +132,7 @@ public class CMMPDILdapCacheService {
         String key = normalizeEmail(group.getEmail());
         if (key != null) {
             cmmpdiGroupSMTP2DnMap.remove(key);
+            logger.debug("Removed BDO group cache for smtp='{}'", LogUtils.sanitize(key));
         }
     }
 

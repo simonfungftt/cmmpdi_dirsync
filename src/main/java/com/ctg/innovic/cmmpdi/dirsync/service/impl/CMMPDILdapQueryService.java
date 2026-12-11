@@ -4,7 +4,11 @@ import com.ctg.innovic.cmmpdi.dirsync.dto.CMMPDILdapGroup;
 import com.ctg.innovic.cmmpdi.dirsync.dto.CMMPDILdapUser;
 import com.ctg.innovic.cmmpdi.dirsync.dto.CMMPExchangeLdapGroup;
 import com.ctg.innovic.cmmpdi.dirsync.utils.Constants;
+import com.ctg.innovic.cmmpdi.dirsync.utils.LdapPagingUtils;
 import com.ctg.innovic.cmmpdi.dirsync.utils.LogUtils;
+import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.google.gson.ExclusionStrategy;
+import com.google.gson.FieldAttributes;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import org.apache.commons.collections4.CollectionUtils;
@@ -21,8 +25,10 @@ import org.springframework.stereotype.Service;
 
 import javax.naming.Name;
 import javax.naming.directory.ModificationItem;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
@@ -34,6 +40,21 @@ import java.util.concurrent.ThreadLocalRandom;
 public class CMMPDILdapQueryService {
 
     private static final DateTimeFormatter DATE_FORMATTER = DateTimeFormatter.ofPattern("yyMMdd");
+
+    private static final Gson SAFE_BACKUP_GSON = new GsonBuilder()
+            .addSerializationExclusionStrategy(new ExclusionStrategy() {
+                @Override
+                public boolean shouldSkipField(FieldAttributes f) {
+                    return f.getAnnotation(JsonIgnore.class) != null
+                            || "password".equalsIgnoreCase(f.getName());
+                }
+
+                @Override
+                public boolean shouldSkipClass(Class<?> clazz) {
+                    return false;
+                }
+            })
+            .create();
 
     private static Logger logger = LogManager.getLogger(CMMPDILdapQueryService.class);
 
@@ -71,7 +92,7 @@ public class CMMPDILdapQueryService {
         String _logMessage = String.format("LDAP Base DN: %s, filter: %s", _query.base(), _query.filter());
         logger.log(Level.DEBUG, _logMessage);
 
-        List<CMMPDILdapUser> _result = ldapTemplate.find(_query, CMMPDILdapUser.class);
+        List<CMMPDILdapUser> _result = LdapPagingUtils.findAllPaged(ldapTemplate, _query, CMMPDILdapUser.class);
 
         _logMessage = String.format("%6d user object fetched", _result.size());
         logger.log(Level.DEBUG, _logMessage);
@@ -141,9 +162,12 @@ public class CMMPDILdapQueryService {
             }
             catch (org.springframework.ldap.CommunicationException ce) {
                 _retryCnt++;
+                logger.debug("CommunicationException in findUsersByEmail for '{}', retry {}/3: {}",
+                        LogUtils.sanitize(email), _retryCnt, ce.getMessage());
             }
         }
 
+        logger.warn("Exhausted retries in findUsersByEmail for '{}'", LogUtils.sanitize(email));
         return null;
     }
 
@@ -160,16 +184,13 @@ public class CMMPDILdapQueryService {
         logger.log(Level.DEBUG, String.format("LDAP Base DN: %s, filter: %s", _query.base(), _query.filter()));
 
         List<CMMPDILdapUser> _result = ldapTemplate.find(_query, CMMPDILdapUser.class);
+        logger.debug("findUsersByEmailInternal for '{}' returned {} record(s)",
+                LogUtils.sanitize(email), _result.size());
 
         if ( logger.isTraceEnabled() ) {
-
-            Gson gson = new GsonBuilder()
-                .disableHtmlEscaping()
-                .setPrettyPrinting() // Optional: formats output nicely
-                .create();
-
             for ( CMMPDILdapUser _user : _result ) {
-                logger.trace( gson.toJson(_user) );
+                logger.trace("dn='{}', mail='{}'",
+                        LogUtils.sanitize(_user.getDn()), LogUtils.sanitize(_user.getEmail()));
             }
         }
 
@@ -189,9 +210,12 @@ public class CMMPDILdapQueryService {
             }
             catch (org.springframework.ldap.CommunicationException ce) {
                 _retryCnt++;
+                logger.debug("CommunicationException in findOneCMMPDIGroupByEmail for '{}', retry {}/3: {}",
+                        LogUtils.sanitize(email), _retryCnt, ce.getMessage());
             }
         }
 
+        logger.warn("Exhausted retries in findOneCMMPDIGroupByEmail for '{}'", LogUtils.sanitize(email));
         return null;
     }
 
@@ -200,13 +224,14 @@ public class CMMPDILdapQueryService {
 
         logEntering();
 
-        logger.debug("Entering " + LogUtils.getCurrentMethodName() + " with search condition mail: '" + email + "'");
+        logger.debug("Entering {} with search condition mail: '{}'",
+                LogUtils.getCurrentMethodName(), LogUtils.sanitize(email));
 
         List<CMMPDILdapGroup> _groups = this.findGroupByEmail(email);
 
         CMMPDILdapGroup _theOneGroup = null;
 
-        if ( _groups != null && _groups.isEmpty() == false ) {
+        if ( _groups != null && !_groups.isEmpty() ) {
             _theOneGroup = _groups.get(0);
         }
 
@@ -217,24 +242,22 @@ public class CMMPDILdapQueryService {
 
     public List<CMMPDILdapGroup> findGroupByEmail(String email) {
 
-        logger.debug("Entering " + LogUtils.getCurrentClassName() + "." + LogUtils.getCurrentMethodName() + " with search condition mail: '" + email + "'");
+        logger.debug("Entering {}.{} with search condition mail: '{}'",
+                LogUtils.getCurrentClassName(), LogUtils.getCurrentMethodName(), LogUtils.sanitize(email));
 
         List<CMMPDILdapGroup> _result = ldapTemplate.find(
                 LdapQueryBuilder.query().where("mail").is(email),
                 CMMPDILdapGroup.class
         );
+        logger.debug("findGroupByEmail for '{}' returned {} record(s)",
+                LogUtils.sanitize(email), _result.size());
 
         if ( logger.isTraceEnabled() ) {
-            Gson gson = new Gson();
             for ( CMMPDILdapGroup _group : _result ) {
-                logger.trace( gson.toJson(_group) );
-                logger.trace( _group.getDn().toString() );
-
-                for ( Name _eachMemberDN : _group.getMembers() ) {
-                    logger.trace( _eachMemberDN.toString());
-                }
-
-//                logger.debug( _group.getMembers().size() );
+                logger.trace("dn='{}', mail='{}', memberCount={}",
+                        LogUtils.sanitize(_group.getDn()),
+                        LogUtils.sanitize(_group.getEmail()),
+                        _group.getMembers() != null ? _group.getMembers().size() : 0);
             }
         }
 
@@ -263,7 +286,7 @@ public class CMMPDILdapQueryService {
 
                 // Backup before removing
                 Path filePath = Path.of("backupdata/" + _eventNum + "_user.json");
-                Files.writeString(filePath, new Gson().toJson(user));
+                writeBackupJson(filePath, user);
 
                 _logMessage = String.format("Data has been backup to %s", filePath.toString() );
                 logger.log(Level.DEBUG, _logMessage);
@@ -273,7 +296,8 @@ public class CMMPDILdapQueryService {
             }
         }
         catch(Exception e) {
-            logger.error("Exception in removing user object with smtp '" +  user.getEmail().toLowerCase() + "' " + e.getMessage());
+            logger.error("Exception in removing user object with smtp '{}' {}",
+                    LogUtils.sanitize(user.getEmail()), e.getMessage());
             return false;
         }
 
@@ -289,7 +313,7 @@ public class CMMPDILdapQueryService {
 
             if ( group != null ) {
 
-                String _logMessage = "Trying to removing group object with smtp='" + group.getEmail().toLowerCase() + "' from CMMP-DI directory.";
+                String _logMessage = "Trying to removing group object with smtp='" + LogUtils.sanitize(group.getEmail()) + "' from CMMP-DI directory.";
                 logger.log(Level.INFO, _logMessage);
 
                 String _datePart = LocalDate.now(ZoneId.systemDefault()).format(DATE_FORMATTER);
@@ -298,12 +322,13 @@ public class CMMPDILdapQueryService {
                 _logMessage =
                         String.format(
                                 "Going to removing group object with smtp=%s dn=%s from CMMP-DI directory, " +
-                                        "this event is marked as %s", group.getEmail().toLowerCase(), group.getDn(), _eventNum);
+                                        "this event is marked as %s",
+                                LogUtils.sanitize(group.getEmail()), LogUtils.sanitize(group.getDn()), _eventNum);
                 logger.log(Level.INFO, _logMessage);
 
                 // Backup before removing
                 Path filePath = Path.of("backupdata/" + _eventNum + "_group.json");
-                Files.writeString(filePath, new Gson().toJson(group));
+                writeBackupJson(filePath, group);
 
                 _logMessage = String.format("Data has been backup to %s", filePath.toString() );
                 logger.log(Level.DEBUG, _logMessage);
@@ -313,7 +338,8 @@ public class CMMPDILdapQueryService {
             }
         }
         catch(Exception e) {
-            logger.error("Exception in removing group object with smtp '" +  group.getEmail().toLowerCase() + "' " + e.getMessage());
+            logger.error("Exception in removing group object with smtp '{}' {}",
+                    LogUtils.sanitize(group.getEmail()), e.getMessage());
             return false;
         }
 
@@ -331,7 +357,7 @@ public class CMMPDILdapQueryService {
 
         logEntering();
 
-        String _logMessage = "Trying to removing object with smtp='" + pSmtpAddress + "' from CMMP-DI directory.";
+        String _logMessage = "Trying to removing object with smtp='" + LogUtils.sanitize(pSmtpAddress) + "' from CMMP-DI directory.";
         logger.log(Level.INFO, _logMessage);
 
         try {
@@ -343,12 +369,13 @@ public class CMMPDILdapQueryService {
                 String _datePart = LocalDate.now(ZoneId.systemDefault()).format(DATE_FORMATTER);
                 String _eventNum = String.format("%s%08d", _datePart, ThreadLocalRandom.current().nextInt(100_000_000));
 
-                _logMessage = String.format("Going to removing user object with smtp=%s from CMMP-DI directory, this event is marked as %s", pSmtpAddress, _eventNum);
+                _logMessage = String.format("Going to removing user object with smtp=%s from CMMP-DI directory, this event is marked as %s",
+                        LogUtils.sanitize(pSmtpAddress), _eventNum);
                 logger.log(Level.INFO, _logMessage);
 
                 // Backup before removing
                 Path filePath = Path.of("backupdata/" + _eventNum + ".json");
-                Files.writeString(filePath, new Gson().toJson(_user));
+                writeBackupJson(filePath, _user);
 
                 _logMessage = String.format("Data has been backup to %s", filePath.toString() );
                 logger.log(Level.DEBUG, _logMessage);
@@ -423,6 +450,29 @@ public class CMMPDILdapQueryService {
         List<ModificationItem> _list = new ArrayList<>();
 
         return true;
+    }
+
+    static String toSafeBackupJson(Object payload) {
+        return SAFE_BACKUP_GSON.toJson(payload);
+    }
+
+    private void writeBackupJson(Path filePath, Object payload) throws IOException {
+        Path parent = filePath.getParent();
+        if (parent != null) {
+            Files.createDirectories(parent);
+            restrictToOwnerOnly(parent, "rwx------");
+        }
+        Files.writeString(filePath, toSafeBackupJson(payload));
+        restrictToOwnerOnly(filePath, "rw-------");
+    }
+
+    private void restrictToOwnerOnly(Path path, String posixPerms) {
+        try {
+            Files.setPosixFilePermissions(path, PosixFilePermissions.fromString(posixPerms));
+        } catch (UnsupportedOperationException | IOException e) {
+            logger.debug("Could not apply POSIX permissions {} to '{}': {}",
+                    posixPerms, LogUtils.sanitize(path), e.getMessage());
+        }
     }
 
     private void logEntering() {

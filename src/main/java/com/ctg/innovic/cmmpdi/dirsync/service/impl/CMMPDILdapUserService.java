@@ -4,6 +4,7 @@ import com.ctg.innovic.cmmpdi.dirsync.dto.CMMPDILdapGroup;
 import com.ctg.innovic.cmmpdi.dirsync.dto.CMMPDILdapUser;
 import com.ctg.innovic.cmmpdi.dirsync.dto.CMMPExchangeLdapUser;
 import com.ctg.innovic.cmmpdi.dirsync.utils.Constants;
+import com.ctg.innovic.cmmpdi.dirsync.utils.LdapPagingUtils;
 import com.ctg.innovic.cmmpdi.dirsync.utils.LdifUtils;
 import com.ctg.innovic.cmmpdi.dirsync.utils.LogUtils;
 import org.apache.commons.lang3.StringUtils;
@@ -23,6 +24,7 @@ import org.springframework.ldap.core.LdapTemplate;
 import org.springframework.ldap.query.LdapQuery;
 import org.springframework.ldap.query.LdapQueryBuilder;
 import org.springframework.ldap.support.LdapNameBuilder;
+import org.springframework.ldap.support.LdapUtils;
 import org.springframework.stereotype.Service;
 
 import javax.mail.internet.AddressException;
@@ -87,10 +89,15 @@ public class CMMPDILdapUserService {
     // Public API
     // -------------------------------------------------------------------------
 
+    /**
+     * Fetches all {@code inetOrgPerson} user entries under the specified CMMP-DI OU using paged search.
+     * If the OU does not yet exist on the target LDAP server, the missing OU hierarchy is created
+     * (unless {@code execution.dryrun=true}) and an empty list is returned.
+     */
     public List<CMMPDILdapUser> getAllUserUnderParamOU(@NotNull String pOU) {
         logEntering();
 
-        logger.info("Trying to fetch CMMP-DI directory users under OU {}", pOU);
+        logger.info("Trying to fetch CMMP-DI directory users under OU {}", LogUtils.sanitize(pOU));
 
         LdapQuery query = LdapQueryBuilder.query()
                 .base(pOU)
@@ -98,57 +105,123 @@ public class CMMPDILdapUserService {
 
         logger.debug("LDAP Base DN: {}, filter: {}", query.base(), query.filter());
 
-        List<CMMPDILdapUser> result = ldapTemplate.find(query, CMMPDILdapUser.class);
+        List<CMMPDILdapUser> result;
+        try {
+            result = LdapPagingUtils.findAllPaged(ldapTemplate, query, CMMPDILdapUser.class);
+        } catch (NameNotFoundException e) {
+            logger.warn("OU {} does not exist. Creating OU hierarchy.", LogUtils.sanitize(pOU));
+            createOuHierarchyIfNotExists(pOU);
+            result = Collections.emptyList();
+        }
         logger.info("{} users have been fetched from directory", String.format("%06d", result.size()));
 
         return result;
     }
 
+    /**
+     * Upserts a CMMP Exchange user into CMMP-DI BDO:
+     * <ol>
+     *   <li>Normalizes {@code mail} to lowercase; skips entries with blank SMTP.</li>
+     *   <li>If a CMMP-DI user with the same SMTP already exists in cache, runs attribute diff/update.</li>
+     *   <li>If a CMMP-DI group currently holds that SMTP, backs up and deletes the colliding group first.</li>
+     *   <li>Otherwise transforms the Exchange DTO and binds a new {@code inetOrgPerson}/{@code user} entry.</li>
+     * </ol>
+     */
     public boolean createOrUpdateCMMPDIUser(@NotNull CMMPExchangeLdapUser exchangeUser) throws NamingException {
         logEntering();
 
         String smtp = normalizeEmail(exchangeUser.getMail());
         if (smtp.isEmpty()) {
-            logger.warn("Skipping user with blank SMTP address, original DN = {}", exchangeUser.getDn());
+            logger.warn("Skipping user with blank SMTP address, original DN = {}", LogUtils.sanitize(exchangeUser.getDn()));
             return false;
         }
 
+        // Branch 1: Existing user found in cache -> update attributes if eligible (extAttr3 in 0..3)
         CMMPDILdapUser existingUser = this.cmmpdiLdapCacheService.getCMMPDIUserDnBySMTP(smtp);
         if (existingUser != null) {
+            logger.debug("Cache hit for user smtp='{}' at DN='{}'; evaluating update",
+                    LogUtils.sanitize(smtp), LogUtils.sanitize(existingUser.getDn()));
             return updateCMMPDIUser(exchangeUser, existingUser);
         }
 
-        // Remove colliding group if the SMTP address was previously assigned to a group
+        // Branch 2: SMTP collision with an existing group -> remove group before creating user
         CMMPDILdapGroup existingGroup = cmmpdiLdapCacheService.getCMMPDIGroupDnBySMTP(smtp);
         if (existingGroup != null) {
             logger.info("Detected SMTP address {} already used by group {}, removing group object.",
-                    smtp, existingGroup.getDn());
+                    LogUtils.sanitize(smtp), LogUtils.sanitize(existingGroup.getDn()));
 
-            if (!executionDryrun) {
+            if (executionDryrun) {
+                logger.debug("[DryRun] Skipping colliding group deletion for DN='{}'",
+                        LogUtils.sanitize(existingGroup.getDn()));
+            } else {
                 if (!cmmpdiLdapQueryService.deleteCMMPDIBDOObjectByGroup(existingGroup)) {
                     logger.error("Failed to remove colliding group {} for SMTP {}; aborting user creation.",
-                            existingGroup.getDn(), smtp);
+                            LogUtils.sanitize(existingGroup.getDn()), LogUtils.sanitize(smtp));
                     return false;
                 }
                 cmmpdiLdapCacheService.removeGroupCache(existingGroup);
             }
         }
 
+        // Branch 3: New user -> transform Exchange attributes and bind under target CMMP-DI OU
         logger.info("Going to create user object with SMTP address = {}, original DN = {}",
-                smtp, exchangeUser.getDn());
+                LogUtils.sanitize(smtp), LogUtils.sanitize(exchangeUser.getDn()));
         return createCMMPDIUser(transformToCMMPDIUser(exchangeUser, null));
+    }
+
+    /**
+     * Deletes a CMMP-DI BDO user that no longer exists in source Exchange LDAP:
+     * <ol>
+     *   <li>Skips DI-native users ({@code extensionAttribute3} outside {@code [0..3]}).</li>
+     *   <li>Respects {@code execution.dryrun=true} without modifying LDAP or writing backups.</li>
+     *   <li>Backs up the entry (excluding {@code password}) via {@link CMMPDILdapQueryService#deleteCMMPDIBDOObjectByUser},
+     *       unbinds it from LDAP, and evicts it from {@link CMMPDILdapCacheService}.</li>
+     * </ol>
+     */
+    public boolean deleteCMMPDIBDOUser(@NotNull CMMPDILdapUser cmmpdiUser) {
+        logEntering();
+
+        if (StringUtils.isBlank(cmmpdiUser.getDn())) {
+            logger.warn("Cannot delete BDO user with blank DN (email={})", LogUtils.sanitize(cmmpdiUser.getEmail()));
+            return false;
+        }
+
+        int extAttr3 = parseIntOrDefault(cmmpdiUser.getExtensionAttribute3(), -1);
+        if (extAttr3 < 0 || extAttr3 > 3) {
+            logger.debug("Skipping delete for BDO user smtp='{}' (DN='{}') because extensionAttribute3='{}' is outside [0..3]",
+                    LogUtils.sanitize(cmmpdiUser.getEmail()),
+                    LogUtils.sanitize(cmmpdiUser.getDn()),
+                    LogUtils.sanitize(cmmpdiUser.getExtensionAttribute3()));
+            return false;
+        }
+
+        logger.info("Going to delete BDO user object smtp='{}', DN='{}', dryRun={}",
+                LogUtils.sanitize(cmmpdiUser.getEmail()),
+                LogUtils.sanitize(cmmpdiUser.getDn()),
+                executionDryrun);
+
+        if (executionDryrun) {
+            logger.debug("[DryRun] Skipping BDO user deletion for DN='{}'", LogUtils.sanitize(cmmpdiUser.getDn()));
+            return true;
+        }
+
+        boolean deleted = cmmpdiLdapQueryService.deleteCMMPDIBDOObjectByUser(cmmpdiUser);
+        if (deleted) {
+            cmmpdiLdapCacheService.removeUserCache(cmmpdiUser);
+        }
+        return deleted;
     }
 
     public boolean deleteCMMPDIUserByDN(@NotNull CMMPDILdapUser cmmpdiUser) {
         logEntering();
 
         if (StringUtils.isBlank(cmmpdiUser.getDn())) {
-            logger.warn("Cannot delete user with blank DN (email={})", cmmpdiUser.getEmail());
+            logger.warn("Cannot delete user with blank DN (email={})", LogUtils.sanitize(cmmpdiUser.getEmail()));
             return false;
         }
 
         Name dn = LdapNameBuilder.newInstance(cmmpdiUser.getDn()).build();
-        logger.info("Going to delete user object with DN '{}' from WGD", dn);
+        logger.info("Going to delete user object with DN '{}' from WGD", LogUtils.sanitize(dn));
 
         if (executionDryrun) {
             return true;
@@ -158,10 +231,10 @@ public class CMMPDILdapUserService {
             ldapTemplate.unbind(dn);
             return true;
         } catch (NameNotFoundException e) {
-            logger.warn("User DN '{}' already absent during delete", dn);
+            logger.warn("User DN '{}' already absent during delete", LogUtils.sanitize(dn));
             return true;
         } catch (Exception e) {
-            logger.error("Failed to delete user DN '{}': {}", dn, e.getMessage(), e);
+            logger.error("Failed to delete user DN '{}': {}", LogUtils.sanitize(dn), e.getMessage(), e);
             return false;
         }
     }
@@ -174,28 +247,40 @@ public class CMMPDILdapUserService {
         return createCMMPDIUser(transformToCMMPDIUser(exchangeUser, null));
     }
 
+    /**
+     * Builds a new CMMP-DI BDO {@code inetOrgPerson}/{@code user} entry from the transformed DTO:
+     * <ol>
+     *   <li>Derives {@code cn} from the email local-part and builds the target DN under {@code ou=BDO,ou=CMMPDI-BDOs}.</li>
+     *   <li>Populates {@code ouPath}, target {@code distinguishedName}, and creation timestamps.</li>
+     *   <li>Ensures parent OUs exist, then binds (or updates on collision) and refreshes the cache.</li>
+     * </ol>
+     */
     protected boolean createCMMPDIUser(CMMPDILdapUser user) throws NamingException {
         String cn = getLocalPart(user.getEmail());
         if (cn == null) {
-            logger.error("Cannot create BDO user: invalid or missing email '{}'", user.getEmail());
+            logger.error("Cannot create BDO user: invalid or missing email '{}'", LogUtils.sanitize(user.getEmail()));
             return false;
         }
 
+        // Reconstruct target OU hierarchy under ou=BDO,ou=CMMPDI-BDOs from the source DN's OUs
         LdapNameBuilder builder = LdapNameBuilder.newInstance(Constants.LdapOu.BDO);
         String[] ous = extractOus(user.getDn());
         logger.debug("OU array = {}", Arrays.toString(ous));
 
+        // Skip the outermost "CMMPBDOs" OU (index ous.length - 1) since Constants.LdapOu.BDO replaces it
         for (int i = ous.length - 2; i >= 0; i--) {
             builder.add("ou", ous[i]);
         }
         Name dn = builder.add("cn", cn).build();
 
         DirContextAdapter context = buildBaseUserContext(dn, cn, user);
-        setAttributeIfNotBlank(context, Constants.LdapField.DISTINGUISHED_NAME, user.getDistinguishedName());
+        context.setAttributeValues(Constants.LdapField.OU_PATH, buildOuPaths(dn));
+        context.setAttributeValue(Constants.LdapField.DISTINGUISHED_NAME, dn.toString());
         setAttributeIfNotBlank(context, Constants.LdapField.EXTENSION_ATTRIBUTE_7, user.getExtensionAttribute7());
         context.setAttributeValue(Constants.LdapField.WHEN_CREATED, formatTimestampOrNow(user.getWhenCreatedInstant()));
         context.setAttributeValue(Constants.LdapField.WHEN_CHANGED, formatTimestampOrNow(user.getWhenChangedInstant()));
 
+        createParentOuHierarchyIfNotExists(dn);
         return bindAndCacheUser(context, user.getEmail(), false);
     }
 
@@ -252,6 +337,11 @@ public class CMMPDILdapUserService {
         // Only update eligible non-mailbox entries (extensionAttribute3 between 0 and 3)
         if (extAttr3 >= 0 && extAttr3 <= 3) {
             updateUserAttributes(exchangeUser, cmmpdiUser);
+        } else {
+            logger.debug("Skipping update for user smtp='{}' (DN='{}') because extensionAttribute3='{}' is outside [0..3]",
+                    LogUtils.sanitize(cmmpdiUser.getEmail()),
+                    LogUtils.sanitize(cmmpdiUser.getDn()),
+                    LogUtils.sanitize(cmmpdiUser.getExtensionAttribute3()));
         }
         return true;
     }
@@ -260,7 +350,8 @@ public class CMMPDILdapUserService {
         logEntering();
 
         Name dn = LdapNameBuilder.newInstance(cmmpdiUser.getDn()).build();
-        logger.debug("Going to update user attributes for smtp='{}', DN='{}'...", cmmpdiUser.getEmail(), dn);
+        logger.debug("Going to update user attributes for smtp='{}', DN='{}'...",
+                LogUtils.sanitize(cmmpdiUser.getEmail()), LogUtils.sanitize(dn));
 
         List<ModificationItem> mods = new ArrayList<>();
 
@@ -288,6 +379,34 @@ public class CMMPDILdapUserService {
                 toCleanString(exchangeUser.getPhysicalDeliveryOfficeName()),
                 toCleanString(cmmpdiUser.getPhysicalDeliveryOfficeName()));
 
+        addDiffIfChanged(mods, Constants.LdapField.DESCRIPTION,
+                toCleanString(exchangeUser.getDescription()),
+                toCleanString(cmmpdiUser.getDescription()));
+
+        addDiffIfChanged(mods, Constants.LdapField.DEPARTMENT,
+                toCleanString(exchangeUser.getDepartment()),
+                toCleanString(cmmpdiUser.getDepartment()));
+
+        addDiffIfChanged(mods, Constants.LdapField.POST_OFFICE_BOX,
+                toCleanString(exchangeUser.getPostOfficeBox()),
+                toCleanString(cmmpdiUser.getPostOfficeBox()));
+
+        addDiffIfChanged(mods, Constants.LdapField.HOME_PHONE,
+                toCleanString(exchangeUser.getHomePhone()),
+                toCleanString(cmmpdiUser.getHomePhone()));
+
+        addDiffIfChanged(mods, Constants.LdapField.PAGER,
+                toCleanString(exchangeUser.getPager()),
+                toCleanString(cmmpdiUser.getPager()));
+
+        addDiffIfChanged(mods, Constants.LdapField.WWW_HOME_PAGE,
+                toCleanString(exchangeUser.getwWWHomePage()),
+                toCleanString(cmmpdiUser.getwWWHomePage()));
+
+        addDiffIfChanged(mods, Constants.LdapField.COUNTRY_CODE,
+                toCleanString(exchangeUser.getCountryCode()),
+                toCleanString(cmmpdiUser.getCountryCode()));
+
         addDiffIfChanged(mods, Constants.LdapField.PROXY_ADDRESSES,
                 normalizeProxyAddresses(exchangeUser.getProxyAddresses()),
                 normalizeProxyAddressesString(cmmpdiUser.getProxyAddresses()));
@@ -300,9 +419,29 @@ public class CMMPDILdapUserService {
                 toCleanString(exchangeUser.getExtensionAttribute3()),
                 toCleanString(cmmpdiUser.getExtensionAttribute3()));
 
+        addDiffIfChanged(mods, Constants.LdapField.EXTENSION_ATTRIBUTE_4,
+                toCleanString(exchangeUser.getExtensionAttribute4()),
+                toCleanString(cmmpdiUser.getExtensionAttribute4()));
+
+        addDiffIfChanged(mods, Constants.LdapField.EXTENSION_ATTRIBUTE_5,
+                toCleanString(exchangeUser.getExtensionAttribute5()),
+                toCleanString(cmmpdiUser.getExtensionAttribute5()));
+
         addDiffIfChanged(mods, Constants.LdapField.EXTENSION_ATTRIBUTE_7,
                 toCleanString(exchangeUser.getExtensionAttribute7()),
                 toCleanString(cmmpdiUser.getExtensionAttribute7()));
+
+        addDiffIfChanged(mods, Constants.LdapField.EXTENSION_ATTRIBUTE_10,
+                toCleanString(exchangeUser.getExtensionAttribute10()),
+                toCleanString(cmmpdiUser.getExtensionAttribute10()));
+
+        addDiffIfChanged(mods, Constants.LdapField.EXTENSION_ATTRIBUTE_11,
+                toCleanString(exchangeUser.getExtensionAttribute11()),
+                toCleanString(cmmpdiUser.getExtensionAttribute11()));
+
+        addDiffIfChanged(mods, Constants.LdapField.EXTENSION_ATTRIBUTE_12,
+                toCleanString(exchangeUser.getExtensionAttribute12()),
+                toCleanString(cmmpdiUser.getExtensionAttribute12()));
 
         addDiffIfChanged(mods, Constants.LdapField.HIDE_FROM_ADDRESS_LISTS,
                 toCleanString(exchangeUser.getMsExchHideFromAddressLists()),
@@ -318,16 +457,19 @@ public class CMMPDILdapUserService {
                 normalizeStoredCertToBase64(cmmpdiUser.getgCert()));
 
         if (mods.isEmpty()) {
-            logger.info("No difference is detected for user object '{}'", exchangeUser.getMail());
+            logger.info("No difference is detected for user object '{}'", LogUtils.sanitize(exchangeUser.getMail()));
             return;
         }
+
+        logger.debug("Prepared {} attribute modification(s) for DN='{}', dryRun={}",
+                mods.size(), LogUtils.sanitize(dn), executionDryrun);
 
         mods.add(new ModificationItem(DirContext.REPLACE_ATTRIBUTE,
                 new BasicAttribute(Constants.LdapField.WHEN_CHANGED, LDAP_TIMESTAMP_FORMAT.format(Instant.now()))));
 
-        mods.forEach(mod -> logger.info("{} {}", dn, mod));
-
-        if (!executionDryrun) {
+        if (executionDryrun) {
+            logger.debug("[DryRun] Skipping LDAP modifyAttributes for DN='{}'", LogUtils.sanitize(dn));
+        } else {
             ldapTemplate.modifyAttributes(dn, mods.toArray(new ModificationItem[0]));
             String normalizedEmail = normalizeEmail(cmmpdiUser.getEmail());
             if (!normalizedEmail.isEmpty()) {
@@ -359,6 +501,13 @@ public class CMMPDILdapUserService {
         target.setTelephoneNumber(src.getTelephoneNumber());
         target.setPhysicalDeliveryOfficeName(src.getPhysicalDeliveryOfficeName());
         target.setTitle(src.getTitle());
+        target.setDescription(src.getDescription());
+        target.setDepartment(src.getDepartment());
+        target.setPostOfficeBox(src.getPostOfficeBox());
+        target.setHomePhone(src.getHomePhone());
+        target.setPager(src.getPager());
+        target.setwWWHomePage(src.getwWWHomePage());
+        target.setCountryCode(toNullableString(src.getCountryCode()));
         target.setHideFromAddressLists(src.getMsExchHideFromAddressLists());
 
         Instant now = Instant.now();
@@ -379,7 +528,12 @@ public class CMMPDILdapUserService {
 
         target.setExtensionAttribute1(toNullableString(src.getExtensionAttribute1()));
         target.setExtensionAttribute3(toNullableString(src.getExtensionAttribute3()));
+        target.setExtensionAttribute4(toNullableString(src.getExtensionAttribute4()));
+        target.setExtensionAttribute5(toNullableString(src.getExtensionAttribute5()));
         target.setExtensionAttribute7(toNullableString(src.getExtensionAttribute7()));
+        target.setExtensionAttribute10(toNullableString(src.getExtensionAttribute10()));
+        target.setExtensionAttribute11(toNullableString(src.getExtensionAttribute11()));
+        target.setExtensionAttribute12(toNullableString(src.getExtensionAttribute12()));
 
         return target;
     }
@@ -401,8 +555,20 @@ public class CMMPDILdapUserService {
         setAttributeIfNotBlank(context, Constants.LdapField.TELEPHONE_NUMBER, user.getTelephoneNumber());
         setAttributeIfNotBlank(context, Constants.LdapField.TITLE, user.getTitle());
         setAttributeIfNotBlank(context, Constants.LdapField.PHYSICAL_DELIVERY_OFFICE_NAME, user.getPhysicalDeliveryOfficeName());
+        setAttributeIfNotBlank(context, Constants.LdapField.DESCRIPTION, user.getDescription());
+        setAttributeIfNotBlank(context, Constants.LdapField.DEPARTMENT, user.getDepartment());
+        setAttributeIfNotBlank(context, Constants.LdapField.POST_OFFICE_BOX, user.getPostOfficeBox());
+        setAttributeIfNotBlank(context, Constants.LdapField.HOME_PHONE, user.getHomePhone());
+        setAttributeIfNotBlank(context, Constants.LdapField.PAGER, user.getPager());
+        setAttributeIfNotBlank(context, Constants.LdapField.WWW_HOME_PAGE, user.getwWWHomePage());
+        setAttributeIfNotBlank(context, Constants.LdapField.COUNTRY_CODE, user.getCountryCode());
         setAttributeIfNotBlank(context, Constants.LdapField.EXTENSION_ATTRIBUTE_1, user.getExtensionAttribute1());
         setAttributeIfNotBlank(context, Constants.LdapField.EXTENSION_ATTRIBUTE_3, user.getExtensionAttribute3());
+        setAttributeIfNotBlank(context, Constants.LdapField.EXTENSION_ATTRIBUTE_4, user.getExtensionAttribute4());
+        setAttributeIfNotBlank(context, Constants.LdapField.EXTENSION_ATTRIBUTE_5, user.getExtensionAttribute5());
+        setAttributeIfNotBlank(context, Constants.LdapField.EXTENSION_ATTRIBUTE_10, user.getExtensionAttribute10());
+        setAttributeIfNotBlank(context, Constants.LdapField.EXTENSION_ATTRIBUTE_11, user.getExtensionAttribute11());
+        setAttributeIfNotBlank(context, Constants.LdapField.EXTENSION_ATTRIBUTE_12, user.getExtensionAttribute12());
         setAttributeIfNotBlank(context, Constants.LdapField.PROXY_ADDRESSES, user.getProxyAddresses());
 
         if (user.getHideFromAddressLists() != null) {
@@ -429,7 +595,8 @@ public class CMMPDILdapUserService {
 
     private boolean bindAndCacheUser(DirContextAdapter context, String email, boolean skipIfExists)
             throws NamingException {
-        logger.debug("Binding LDAP user context: {}", context);
+        logger.debug("Binding LDAP user DN='{}', dryRun={}",
+                LogUtils.sanitize(context.getDn()), executionDryrun);
         if (executionDryrun) {
             return true;
         }
@@ -449,17 +616,17 @@ public class CMMPDILdapUserService {
                 return handleExistingEntryOnBind(context, normalizedEmail, skipIfExists);
             }
             logger.error("Failed to bind user {} (UncategorizedLdapException): {}",
-                    context.getDn(), e.getMessage(), e);
+                    LogUtils.sanitize(context.getDn()), e.getMessage(), e);
             return false;
         } catch (Exception e) {
-            logger.error("Failed to bind user {}: {}", context.getDn(), e.getMessage(), e);
+            logger.error("Failed to bind user {}: {}", LogUtils.sanitize(context.getDn()), e.getMessage(), e);
             return false;
         }
     }
 
     private boolean handleExistingEntryOnBind(DirContextAdapter context, String normalizedEmail, boolean skipIfExists) {
         if (skipIfExists) {
-            logger.info("User {} already exists; skipping update as requested.", context.getDn());
+            logger.info("User {} already exists; skipping update as requested.", LogUtils.sanitize(context.getDn()));
             if (!normalizedEmail.isEmpty()) {
                 cmmpdiLdapCacheService.addUserCache(normalizedEmail);
             }
@@ -470,7 +637,7 @@ public class CMMPDILdapUserService {
             DirContextOperations existing = findExistingEntry(context);
             if (existing == null) {
                 logger.error("Server reported entry already exists for DN '{}', but lookup returned no match.",
-                        context.getDn());
+                        LogUtils.sanitize(context.getDn()));
                 return false;
             }
 
@@ -484,7 +651,7 @@ public class CMMPDILdapUserService {
                 existing.setAttributeValues(name, values.isEmpty() ? null : values.toArray());
             }
 
-            logger.debug("Updating existing LDAP user context at DN '{}'", existing.getDn());
+            logger.debug("Updating existing LDAP user context at DN '{}'", LogUtils.sanitize(existing.getDn()));
             ldapTemplate.modifyAttributes(existing);
 
             if (!normalizedEmail.isEmpty()) {
@@ -492,7 +659,7 @@ public class CMMPDILdapUserService {
             }
             return true;
         } catch (Exception e) {
-            logger.error("Failed to update existing user {}: {}", context.getDn(), e.getMessage(), e);
+            logger.error("Failed to update existing user {}: {}", LogUtils.sanitize(context.getDn()), e.getMessage(), e);
             return false;
         }
     }
@@ -517,7 +684,7 @@ public class CMMPDILdapUserService {
             }
             Name existingDn = matches.get(0).getDn();
             logger.warn("User cn='{}' already exists under different DN '{}' (target was '{}'); updating in place.",
-                    cn, existingDn, context.getDn());
+                    LogUtils.sanitize(cn), LogUtils.sanitize(existingDn), LogUtils.sanitize(context.getDn()));
             return ldapTemplate.lookupContext(existingDn);
         }
     }
@@ -538,7 +705,10 @@ public class CMMPDILdapUserService {
         if (dstVal.equals(srcVal)) {
             return;
         }
-        logger.debug("Detected {} difference, CMMP='{}', while CMMP-DI='{}'", fieldName, srcVal, dstVal);
+        logger.debug("Detected {} difference, CMMP='{}', while CMMP-DI='{}'",
+                LogUtils.sanitize(fieldName),
+                LogUtils.redactIfSensitive(fieldName, srcVal),
+                LogUtils.redactIfSensitive(fieldName, dstVal));
         // Empty string is invalid for many LDAP syntaxes; pass a valueless BasicAttribute to clear it
         BasicAttribute attribute = srcVal.isEmpty()
                 ? new BasicAttribute(fieldName)
@@ -689,6 +859,80 @@ public class CMMPDILdapUserService {
             }
         }
         return ouList.toArray(new String[0]);
+    }
+
+    private void createParentOuHierarchyIfNotExists(Name entryDn) {
+        LdapName ldapName = LdapUtils.newLdapName(entryDn);
+        if (ldapName.size() <= 1) {
+            return;
+        }
+        LdapName parentDn = new LdapName(ldapName.getRdns().subList(0, ldapName.size() - 1));
+        createOuHierarchyIfNotExists(parentDn);
+    }
+
+    private void createOuHierarchyIfNotExists(@NotNull String pOU) {
+        if (StringUtils.isBlank(pOU)) {
+            return;
+        }
+        createOuHierarchyIfNotExists(LdapUtils.newLdapName(pOU));
+    }
+
+    private void createOuHierarchyIfNotExists(@NotNull LdapName targetDn) {
+        if (executionDryrun) {
+            logger.info("[DryRun] Would ensure OU hierarchy exists: {}", targetDn);
+            return;
+        }
+
+        LdapNameBuilder currentDnBuilder = LdapNameBuilder.newInstance();
+        for (Rdn rdn : targetDn.getRdns()) {
+            currentDnBuilder.add(rdn.getType(), rdn.getValue());
+
+            if (!"ou".equalsIgnoreCase(rdn.getType())) {
+                continue;
+            }
+
+            LdapName currentDn = currentDnBuilder.build();
+            try {
+                DirContextAdapter context = new DirContextAdapter(currentDn);
+                context.setAttributeValues(Constants.LdapField.OBJECT_CLASS,
+                        new String[]{"top", "organizationalUnit"});
+                context.setAttributeValue("ou", rdn.getValue().toString());
+                ldapTemplate.bind(context);
+                logger.info("Created missing OU: {}", currentDn);
+            } catch (NameAlreadyBoundException ignored) {
+                // Parent OU already exists
+            } catch (UncategorizedLdapException e) {
+                if (!isAlreadyExistsError(e)) {
+                    throw e;
+                }
+            }
+        }
+    }
+
+    private String[] buildOuPaths(Name dn) {
+        LdapName ldapName = LdapUtils.newLdapName(dn);
+        List<String> paths = new ArrayList<>();
+        paths.add("/");
+
+        StringBuilder currentPath = new StringBuilder();
+        for (Rdn rdn : ldapName.getRdns()) {
+            if ("ou".equalsIgnoreCase(rdn.getType())) {
+                String segment = normalizeOuSegment(rdn.getValue().toString());
+                currentPath.append('/').append(segment);
+                paths.add(currentPath.toString());
+            }
+        }
+        return paths.toArray(new String[0]);
+    }
+
+    private String normalizeOuSegment(String segment) {
+        if ("cmmpdi-bdos".equalsIgnoreCase(segment)) {
+            return "CMMPDI-BDOs";
+        }
+        if ("bdo".equalsIgnoreCase(segment)) {
+            return "BDO";
+        }
+        return segment;
     }
 
     private static int parseIntOrDefault(String value, int defaultValue) {

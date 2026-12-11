@@ -46,13 +46,22 @@ public class ConsolidateWGDRunner implements ApplicationRunner {
 
             String _logMessage = "Start WGD consolidation process in CMMP-DI...";
             logger.log(Level.INFO, _logMessage);
+            long startMs = System.currentTimeMillis();
 
             // (a). Read CMMP-DI directory information into memory
+            logger.debug("Initialising CMMP-DI BDO and WGD caches for WGD consolidation...");
             cmmpdiLdapCacheService.initCMMPDIBDO();
             cmmpdiLdapCacheService.initCMMPDIWGD();
+            logger.debug("Caches initialised: bdoUsers={}, bdoGroups={}, wgdUsers={}, wgdGroups={}",
+                    cmmpdiLdapCacheService.getAllBDOUsersFromBDOFromCache().size(),
+                    cmmpdiLdapCacheService.getAllBDOGroupsFromBDOFromCache().size(),
+                    cmmpdiLdapCacheService.getWGDUsersFromWGDFromCache().size(),
+                    cmmpdiLdapCacheService.getWGDGroupsFromWGDFromCache().size());
 
             try {
+                logger.debug("Starting WGD user synchronization...");
                 cmmpdiLdapWGDService.syncWGDUsers();
+                logger.debug("Completed WGD user synchronization.");
             }
             catch (InvalidNameException e) {
                 _logMessage = String.format("Exception in WGD (user) address book refreshing, due to %s", e.getMessage());
@@ -63,13 +72,16 @@ public class ConsolidateWGDRunner implements ApplicationRunner {
             }
 
             try {
+                logger.debug("Starting WGD group synchronization...");
                 cmmpdiLdapWGDService.syncWGDGroups();
+                logger.debug("Completed WGD group synchronization.");
             }
             catch (Exception e) {
                 _logMessage = String.format("Exception in WGD (group) address book refreshing, due to %s", e.getMessage());
                 logger.log(Level.ERROR, _logMessage);
             }
 
+            logger.debug("Finished WGD consolidation process in {} ms", System.currentTimeMillis() - startMs);
         }
     }
 

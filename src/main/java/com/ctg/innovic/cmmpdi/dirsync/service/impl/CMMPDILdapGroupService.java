@@ -130,22 +130,27 @@ public class CMMPDILdapGroupService {
         // Remove colliding user if the SMTP address was previously assigned to a user object
         if (collidingUser != null) {
             logger.info("Detected SMTP address {} already used by user {}, removing colliding user object.",
-                    smtp, collidingUser.getDn());
+                    LogUtils.sanitize(smtp), LogUtils.sanitize(collidingUser.getDn()));
             if (!deleteCollidingUser(collidingUser)) {
                 logger.error("Failed to remove colliding user {} for SMTP {}; aborting group sync.",
-                        collidingUser.getDn(), smtp);
+                        LogUtils.sanitize(collidingUser.getDn()), LogUtils.sanitize(smtp));
                 return false;
             }
         }
 
         if (existingGroup == null) {
-            logger.info("Going to create group {} with SMTP address {}", exchangeGroup.getDn(), smtp);
+            logger.info("Going to create group {} with SMTP address {}",
+                    LogUtils.sanitize(exchangeGroup.getDn()), LogUtils.sanitize(smtp));
             return this.createCMMPDIGroup(exchangeGroup);
         }
 
+        logger.debug("Cache hit for group smtp='{}' at DN='{}'; updating attributes and membership",
+                LogUtils.sanitize(smtp), LogUtils.sanitize(existingGroup.getDn()));
         // Normal update path for existing group
         boolean attrsUpdated = this.updateGroupAttributes(exchangeGroup, existingGroup);
         boolean membersUpdated = this.updateGroupMembership(exchangeGroup, existingGroup);
+        logger.debug("Group update result for smtp='{}': attrsUpdated={}, membersUpdated={}",
+                LogUtils.sanitize(smtp), attrsUpdated, membersUpdated);
         return attrsUpdated && membersUpdated;
     }
 
@@ -212,7 +217,8 @@ public class CMMPDILdapGroupService {
             }
         }
 
-        logger.debug("WGD Group context = {}", context);
+        logger.debug("Prepared WGD Group DN='{}', memberCount={}, dryRun={}",
+                LogUtils.sanitize(dn), members != null ? members.size() : 0, executionDryrun);
         return bindOrUpdateGroup(context, true);
     }
 /*
@@ -293,9 +299,10 @@ public class CMMPDILdapGroupService {
 
         // 2. Group does not exist — build new entry context
         DirContextAdapter context = buildBdoGroupContext(exchangeGroup, targetDn, smtp, cn);
-        logger.debug("Binding new BDO Group context = {}", context);
+        logger.debug("Binding new BDO Group DN='{}', dryRun={}", LogUtils.sanitize(targetDn), executionDryrun);
 
         if (executionDryrun) {
+            logger.debug("[DryRun] Skipping LDAP bind for BDO Group DN='{}'", LogUtils.sanitize(targetDn));
             return true;
         }
 
@@ -1074,7 +1081,10 @@ public class CMMPDILdapGroupService {
         if (dstVal.equals(srcVal)) {
             return;
         }
-        logger.debug("Detected {} difference, CMMP='{}', while CMMP-DI='{}'", fieldName, srcVal, dstVal);
+        logger.debug("Detected {} difference, CMMP='{}', while CMMP-DI='{}'",
+                LogUtils.sanitize(fieldName),
+                LogUtils.redactIfSensitive(fieldName, srcVal),
+                LogUtils.redactIfSensitive(fieldName, dstVal));
         BasicAttribute attribute = srcVal.isEmpty()
                 ? new BasicAttribute(fieldName)
                 : new BasicAttribute(fieldName, srcVal);

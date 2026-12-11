@@ -84,7 +84,17 @@ public final class Constants {
         public static final String MEMBER = "member";
         public static final String EXTENSION_ATTRIBUTE_1 = "extensionAttribute1";
         public static final String EXTENSION_ATTRIBUTE_3 = "extensionAttribute3";
+        public static final String EXTENSION_ATTRIBUTE_4 = "extensionAttribute4";
+        public static final String EXTENSION_ATTRIBUTE_5 = "extensionAttribute5";
         public static final String EXTENSION_ATTRIBUTE_7 = "extensionAttribute7";
+        public static final String EXTENSION_ATTRIBUTE_10 = "extensionAttribute10";
+        public static final String EXTENSION_ATTRIBUTE_11 = "extensionAttribute11";
+        public static final String EXTENSION_ATTRIBUTE_12 = "extensionAttribute12";
+        public static final String DEPARTMENT = "department";
+        public static final String POST_OFFICE_BOX = "postOfficeBox";
+        public static final String HOME_PHONE = "homePhone";
+        public static final String PAGER = "pager";
+        public static final String WWW_HOME_PAGE = "wWWHomePage";
         public static final String G_CERT = "gCert";
         public static final String USER_CERT = "userCert";
         public static final String USER_CERT_17 = "userCert17";

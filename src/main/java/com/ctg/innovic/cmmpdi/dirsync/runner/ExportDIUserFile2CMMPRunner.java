@@ -5,7 +5,7 @@ import com.ctg.innovic.cmmpdi.dirsync.service.impl.CMMPDILdapCacheService;
 import com.ctg.innovic.cmmpdi.dirsync.service.impl.CMMPDILdapGroupService;
 import com.ctg.innovic.cmmpdi.dirsync.service.impl.CMMPDILdapUserService;
 import com.ctg.innovic.cmmpdi.dirsync.utils.Constants;
-import com.google.gson.Gson;
+import com.ctg.innovic.cmmpdi.dirsync.utils.LogUtils;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -39,24 +39,33 @@ public class ExportDIUserFile2CMMPRunner implements ApplicationRunner {
 
         if ( args.containsOption(Constants.SyncArg.EXPORT.getValue()) ) {
 
-            String _logMessage = "Start running full directory sync to CMMP-DI";
-            logger.log(Level.INFO, _logMessage);
+            long startMs = System.currentTimeMillis();
+            logger.log(Level.INFO, "Start exporting CMMP-DI users (extensionAttribute3 >= 4)");
 
-            /**
-             * This process is to read CMMP LDAP information (by OU), and write into same OU
-             */
             cmmpdiLdapCacheService.initCMMPDIBDO();
 
             List<CMMPDILdapUser> _users = cmmpdiLdapCacheService.getAllBDOUsersFromBDOFromCache();
+            logger.debug("Loaded {} BDO users from cache for export filtering", _users.size());
 
-            Gson _gson = new Gson();
-
+            int exportedCount = 0;
             for ( CMMPDILdapUser _user : _users ) {
-
-                if ( Integer.valueOf(_user.getExtensionAttribute3()) >= 4 ) {
-                    logger.info( _gson.toJson(_user));
+                try {
+                    if ( Integer.parseInt(_user.getExtensionAttribute3()) >= 4 ) {
+                        exportedCount++;
+                        logger.info("Export user: dn='{}', email='{}', extensionAttribute3='{}'",
+                                LogUtils.sanitize(_user.getDn()),
+                                LogUtils.sanitize(_user.getEmail()),
+                                LogUtils.sanitize(_user.getExtensionAttribute3()));
+                    }
+                } catch (NumberFormatException e) {
+                    logger.debug("Skipping user '{}' with non-numeric extensionAttribute3='{}'",
+                            LogUtils.sanitize(_user.getEmail()),
+                            LogUtils.sanitize(_user.getExtensionAttribute3()));
                 }
             }
+
+            logger.debug("Completed user export: matched={} of total={}, elapsedMs={}",
+                    exportedCount, _users.size(), System.currentTimeMillis() - startMs);
         }
     }
 }

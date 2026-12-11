@@ -88,8 +88,24 @@ public final class CMMPDILdapUser {
     @Attribute(name = "houseIdentifier")
     private String houseIdentifier;
 
+    @Attribute(name = "department")
+    private String department;
+
+    @Attribute(name = "postOfficeBox")
+    private String postOfficeBox;
+
+    @Attribute(name = "homePhone")
+    private String homePhone;
+
+    @Attribute(name = "pager")
+    private String pager;
+
+    @Attribute(name = "wWWHomePage")
+    private String wWWHomePage;
+
     // --- Security & Certificates ---
 
+    @JsonIgnore
     @Attribute(name = "userPassword")
     private String password;
 
@@ -113,8 +129,23 @@ public final class CMMPDILdapUser {
     @Attribute(name = "extensionAttribute3")
     private String extensionAttribute3;
 
+    @Attribute(name = "extensionAttribute4")
+    private String extensionAttribute4;
+
+    @Attribute(name = "extensionAttribute5")
+    private String extensionAttribute5;
+
     @Attribute(name = "extensionAttribute7")
     private String extensionAttribute7;
+
+    @Attribute(name = "extensionAttribute10")
+    private String extensionAttribute10;
+
+    @Attribute(name = "extensionAttribute11")
+    private String extensionAttribute11;
+
+    @Attribute(name = "extensionAttribute12")
+    private String extensionAttribute12;
 
     @Attribute(name = "whenCreated")
     private String whenCreated;
@@ -308,6 +339,46 @@ public final class CMMPDILdapUser {
         this.houseIdentifier = houseIdentifier;
     }
 
+    public String getDepartment() {
+        return department;
+    }
+
+    public void setDepartment(String department) {
+        this.department = department;
+    }
+
+    public String getPostOfficeBox() {
+        return postOfficeBox;
+    }
+
+    public void setPostOfficeBox(String postOfficeBox) {
+        this.postOfficeBox = postOfficeBox;
+    }
+
+    public String getHomePhone() {
+        return homePhone;
+    }
+
+    public void setHomePhone(String homePhone) {
+        this.homePhone = homePhone;
+    }
+
+    public String getPager() {
+        return pager;
+    }
+
+    public void setPager(String pager) {
+        this.pager = pager;
+    }
+
+    public String getwWWHomePage() {
+        return wWWHomePage;
+    }
+
+    public void setwWWHomePage(String wWWHomePage) {
+        this.wWWHomePage = wWWHomePage;
+    }
+
     public String getPassword() {
         return password;
     }
@@ -373,9 +444,25 @@ public final class CMMPDILdapUser {
         this.extensionAttribute3 = extensionAttribute3;
     }
 
+    public String getExtensionAttribute4() {
+        return extensionAttribute4;
+    }
+
+    public void setExtensionAttribute4(String extensionAttribute4) {
+        this.extensionAttribute4 = extensionAttribute4;
+    }
+
+    public String getExtensionAttribute5() {
+        return extensionAttribute5;
+    }
+
+    public void setExtensionAttribute5(String extensionAttribute5) {
+        this.extensionAttribute5 = extensionAttribute5;
+    }
+
     public String getExtensionAttribute7() {
         if (extensionAttribute7 == null || extensionAttribute7.isBlank() || "null".equalsIgnoreCase(extensionAttribute7.trim())) {
-            return "3";
+            return null;
         }
 
         return extensionAttribute7.trim();
@@ -383,6 +470,30 @@ public final class CMMPDILdapUser {
 
     public void setExtensionAttribute7(String extensionAttribute7) {
         this.extensionAttribute7 = extensionAttribute7;
+    }
+
+    public String getExtensionAttribute10() {
+        return extensionAttribute10;
+    }
+
+    public void setExtensionAttribute10(String extensionAttribute10) {
+        this.extensionAttribute10 = extensionAttribute10;
+    }
+
+    public String getExtensionAttribute11() {
+        return extensionAttribute11;
+    }
+
+    public void setExtensionAttribute11(String extensionAttribute11) {
+        this.extensionAttribute11 = extensionAttribute11;
+    }
+
+    public String getExtensionAttribute12() {
+        return extensionAttribute12;
+    }
+
+    public void setExtensionAttribute12(String extensionAttribute12) {
+        this.extensionAttribute12 = extensionAttribute12;
     }
 
     public String getWhenCreated() {

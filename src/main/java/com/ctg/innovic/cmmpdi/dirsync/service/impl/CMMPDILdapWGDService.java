@@ -152,25 +152,29 @@ public class CMMPDILdapWGDService {
         List<CMMPDILdapUser> _wgdUsers = getWGDUserInWGDOU(pSearchKey);
 
         List<CMMPDILdapUser> _inWGDButNotInBDO = (List<CMMPDILdapUser>) CollectionUtils.subtract(_wgdUsers, _bdoUsers);
+        List<CMMPDILdapUser> _inBDOButNotInWGD = (List<CMMPDILdapUser>) CollectionUtils.subtract(_bdoUsers, _wgdUsers);
+        List<CMMPDILdapUser> unionUserList = new ArrayList<>(CollectionUtils.intersection(_bdoUsers, _wgdUsers));
+
+        if (!_bdoUsers.isEmpty() || !_wgdUsers.isEmpty()) {
+            logger.debug("WGD user bucket '{}': bdo={}, wgd={}, toDelete={}, toAdd={}, inBoth={}, dryRun={}",
+                    LogUtils.sanitize(pSearchKey), _bdoUsers.size(), _wgdUsers.size(),
+                    _inWGDButNotInBDO.size(), _inBDOButNotInWGD.size(), unionUserList.size(), executionDryrun);
+        }
 
         for ( CMMPDILdapUser wgdUser : _inWGDButNotInBDO ){
-            _logMessage = wgdUser.getEmail() + " could not be found in BDO OUs, removing WGD user by DN " + wgdUser.getDn();
+            _logMessage = LogUtils.sanitize(wgdUser.getEmail()) + " could not be found in BDO OUs, removing WGD user by DN " + LogUtils.sanitize(wgdUser.getDn());
             logger.log(Level.INFO, _logMessage);
             this.cmmpdiLdapUserService.deleteCMMPDIUserByDN(wgdUser);
         }
 
-        List<CMMPDILdapUser> _inBDOButNotInWGD = (List<CMMPDILdapUser>) CollectionUtils.subtract(_bdoUsers, _wgdUsers);
-
         for ( CMMPDILdapUser bdoUser : _inBDOButNotInWGD ){
-            _logMessage = bdoUser.getEmail() + " could not be found in WGD OUs, adding BDO user into WGD";
+            _logMessage = LogUtils.sanitize(bdoUser.getEmail()) + " could not be found in WGD OUs, adding BDO user into WGD";
             logger.log(Level.INFO, _logMessage);
             this.cmmpdiLdapUserService.createWGDCMMPDIUser(bdoUser);
         }
 
-        List<CMMPDILdapUser> unionUserList = new ArrayList<>(CollectionUtils.intersection(_bdoUsers, _wgdUsers));
-
         for ( CMMPDILdapUser bdoUser : unionUserList ){
-            _logMessage = bdoUser.getEmail() + " found in both BDO and WGD OU, updating from BDO";
+            _logMessage = LogUtils.sanitize(bdoUser.getEmail()) + " found in both BDO and WGD OU, updating from BDO";
             logger.log(Level.INFO, _logMessage);
             //this.cmmpdiLdapUserService.createWGDCMMPDIUser(bdoUser);
         }
@@ -186,25 +190,29 @@ public class CMMPDILdapWGDService {
         List<CMMPDILdapGroup> _wgdGroups = getWGDGroupInWGDOU(pSearchKey);
 
         List<CMMPDILdapGroup> _inWGDButNotInBDO = (List<CMMPDILdapGroup>) CollectionUtils.subtract(_wgdGroups, _bdoGroups);
+        List<CMMPDILdapGroup> _inBDOButNotInWGD = (List<CMMPDILdapGroup>) CollectionUtils.subtract(_bdoGroups, _wgdGroups);
+        List<CMMPDILdapGroup> unionGroupList = new ArrayList<>(CollectionUtils.intersection(_bdoGroups, _wgdGroups));
+
+        if (!_bdoGroups.isEmpty() || !_wgdGroups.isEmpty()) {
+            logger.debug("WGD group bucket '{}': bdo={}, wgd={}, toDelete={}, toAdd={}, toUpdate={}, dryRun={}",
+                    LogUtils.sanitize(pSearchKey), _bdoGroups.size(), _wgdGroups.size(),
+                    _inWGDButNotInBDO.size(), _inBDOButNotInWGD.size(), unionGroupList.size(), executionDryrun);
+        }
 
         for ( CMMPDILdapGroup wgdGroup : _inWGDButNotInBDO ){
-            String _logMessage = wgdGroup.getEmail() + " could not be found in BDO OUs, removing WGD user by DN " + wgdGroup.getDn();
+            String _logMessage = LogUtils.sanitize(wgdGroup.getEmail()) + " could not be found in BDO OUs, removing WGD user by DN " + LogUtils.sanitize(wgdGroup.getDn());
             logger.log(Level.INFO, _logMessage);
             //this.cmmpdiLdapUserService.deleteCMMPDIUserByDN(wgdUser);
         }
 
-        List<CMMPDILdapGroup> _inBDOButNotInWGD = (List<CMMPDILdapGroup>) CollectionUtils.subtract(_bdoGroups, _wgdGroups);
-
         for ( CMMPDILdapGroup bdoGroup : _inBDOButNotInWGD ){
-            String _logMessage = bdoGroup.getEmail() + " could not be found in WGD OUs, adding BDO user into WGD";
+            String _logMessage = LogUtils.sanitize(bdoGroup.getEmail()) + " could not be found in WGD OUs, adding BDO user into WGD";
             logger.log(Level.INFO, _logMessage);
             this.cmmpdiLdapGroupService.createWGDCMMPDIGroup(bdoGroup);
         }
 
-        List<CMMPDILdapGroup> unionGroupList = new ArrayList<>(CollectionUtils.intersection(_bdoGroups, _wgdGroups));
-
         for ( CMMPDILdapGroup bdoGroup : unionGroupList ){
-            String _logMessage = bdoGroup.getEmail() + " found in both BDO and WGD OU, updating from BDO";
+            String _logMessage = LogUtils.sanitize(bdoGroup.getEmail()) + " found in both BDO and WGD OU, updating from BDO";
             logger.log(Level.INFO, _logMessage);
             this.cmmpdiLdapGroupService.updateWGDCMMPDIGroup(bdoGroup);
         }

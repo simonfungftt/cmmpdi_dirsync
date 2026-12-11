@@ -67,11 +67,7 @@ public class CMMPCacheService {
         }
         logger.info("{} BDO user entries have been initialised.", _users.size());
 
-        if ( logger.isDebugEnabled() ) {
-            for ( String _dn : cmmpDN2SmtpMap.keySet() ) {
-                //logger.debug("dn="+_dn+ ", smtp=" + cmmpDN2SmtpMap.get(_dn));
-            }
-        }
+        logger.debug("Initialised CMMP DN->SMTP map with {} total entries.", cmmpDN2SmtpMap.size());
     }
 
     private void addCache(@NotNull String key, @NotNull String value) {
