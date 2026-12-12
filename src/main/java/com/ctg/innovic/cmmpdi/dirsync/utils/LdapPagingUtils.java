@@ -71,7 +71,7 @@ public final class LdapPagingUtils {
                     } while (processor.hasMore());
                     return null;
                 },
-                false,
+                true,
                 false,
                 true
         );

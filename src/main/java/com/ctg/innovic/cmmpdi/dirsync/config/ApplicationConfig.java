@@ -83,7 +83,7 @@ public class ApplicationConfig {
         PooledContextSource pooledContextSource = new PooledContextSource(poolConfig);
         pooledContextSource.setContextSource(ldapContextSource);
         // Required whenever testOnBorrow, testOnReturn, or testWhileIdle is true
-        pooledContextSource.setDirContextValidator(new DefaultDirContextValidator());
+        pooledContextSource.setDirContextValidator(createDirContextValidator("CMMP-DI"));
 
         return pooledContextSource;
     }
@@ -118,9 +118,43 @@ public class ApplicationConfig {
         PooledContextSource pooledContextSource = new PooledContextSource(poolConfig);
         pooledContextSource.setContextSource(ldapContextSource);
         // Required whenever testOnBorrow, testOnReturn, or testWhileIdle is true
-        pooledContextSource.setDirContextValidator(new DefaultDirContextValidator());
+        pooledContextSource.setDirContextValidator(createDirContextValidator("Exchange"));
 
         return pooledContextSource;
+    }
+
+    /**
+     * Builds a {@link DefaultDirContextValidator} with a 5-second search time limit
+     * (default 500ms is too short for remote LDAPS) and WARN-level failure logging so
+     * connection/TLS/permission root causes are visible without enabling global DEBUG.
+     */
+    private DefaultDirContextValidator createDirContextValidator(String poolName) {
+        DefaultDirContextValidator validator = new DefaultDirContextValidator() {
+            @Override
+            public boolean validateDirContext(
+                    org.springframework.ldap.pool2.DirContextType contextType,
+                    javax.naming.directory.DirContext dirContext) {
+                try {
+                    javax.naming.NamingEnumeration<?> results = dirContext.search(
+                            getBase(), getFilter(), getSearchControls());
+                    try {
+                        if (results.hasMore()) {
+                            return true;
+                        }
+                        logger.warn("{} LDAP DirContext validation returned 0 entries (base='{}', filter='{}')",
+                                poolName, getBase(), getFilter());
+                        return false;
+                    } finally {
+                        results.close();
+                    }
+                } catch (Exception e) {
+                    logger.warn("{} LDAP DirContext validation failed: {}", poolName, e.getMessage(), e);
+                    return false;
+                }
+            }
+        };
+        validator.getSearchControls().setTimeLimit(5000);
+        return validator;
     }
 
     @Bean("cmmpdiLdapTemplate")
