@@ -23,7 +23,7 @@ public class DirsyncApplication {
 	public static void main(String[] args) {
 
 		// Disable LDAP Endpoint Identification / SAN verification
-		System.setProperty("com.sun.jndi.ldap.object.disableEndpointIdentification", "true");
+		//System.setProperty("com.sun.jndi.ldap.object.disableEndpointIdentification", "true");
 
 		System.out.println("JAR Build Time: " + readBuildTime());
 
