@@ -1,12 +1,16 @@
 package com.ctg.innovic.cmmpdi.dirsync.utils;
 
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 import org.springframework.ldap.control.PagedResultsDirContextProcessor;
 import org.springframework.ldap.core.ContextMapper;
+import org.springframework.ldap.core.ContextSource;
 import org.springframework.ldap.core.DirContextOperations;
 import org.springframework.ldap.core.LdapOperations;
 import org.springframework.ldap.core.LdapTemplate;
 import org.springframework.ldap.core.support.SingleContextSource;
 import org.springframework.ldap.odm.core.ObjectDirectoryMapper;
+import org.springframework.ldap.pool2.factory.PooledContextSource;
 import org.springframework.ldap.query.LdapQuery;
 
 import javax.naming.directory.SearchControls;
@@ -19,28 +23,64 @@ import java.util.List;
  */
 public final class LdapPagingUtils {
 
-    public static final int DEFAULT_PAGE_SIZE = 500;
+    private static final Logger logger = LogManager.getLogger(LdapPagingUtils.class);
+
+    public static final int DEFAULT_PAGE_SIZE = 1000;
+    public static final long DEFAULT_PAGE_DELAY_MS = 1000L;
 
     private LdapPagingUtils() {
         throw new UnsupportedOperationException("Utility class cannot be instantiated");
     }
 
     public static <T> List<T> findAllPaged(LdapTemplate ldapTemplate, LdapQuery query, Class<T> clazz) {
-        return findAllPaged(ldapTemplate, query, clazz, DEFAULT_PAGE_SIZE);
+        return findAllPaged(ldapTemplate, query, clazz, DEFAULT_PAGE_SIZE, DEFAULT_PAGE_DELAY_MS);
+    }
+
+    public static <T> List<T> findAllPaged(
+            LdapTemplate ldapTemplate, LdapQuery query, Class<T> clazz, int pageSize) {
+        return findAllPaged(ldapTemplate, query, clazz, pageSize, DEFAULT_PAGE_DELAY_MS);
     }
 
     /**
-     * Executes a paged LDAP search and maps each result using Spring LDAP's {@link ObjectDirectoryMapper}.
+     * Executes a paged LDAP search and maps each result using Spring LDAP's {@link ObjectDirectoryMapper},
+     * optionally sleeping {@code pageDelayMs} milliseconds between consecutive pages to throttle load
+     * on the directory server.
      *
-     * <p>All pages are fetched on a single borrowed LDAP connection via
+     * <p>All pages are fetched on a single LDAP connection via
      * {@link SingleContextSource#doWithSingleContext} because LDAP servers (including Active Directory)
-     * bind the paging cookie to the connection that initiated the search.
+     * bind the paging cookie to the connection that initiated the search. When the template uses a
+     * {@link PooledContextSource}, its underlying unpooled {@link ContextSource} is unwrapped because
+     * pooled {@code DelegatingLdapContext} wrappers forbid {@code setRequestControls}.
      */
     public static <T> List<T> findAllPaged(
-            LdapTemplate ldapTemplate, LdapQuery query, Class<T> clazz, int pageSize) {
+            LdapTemplate ldapTemplate, LdapQuery query, Class<T> clazz, int pageSize, long pageDelayMs) {
+        ObjectDirectoryMapper odm = ldapTemplate.getObjectDirectoryMapper();
+        return findAllPaged(
+                ldapTemplate,
+                query,
+                (ContextMapper<T>) ctx -> odm.mapFromLdapDataEntry((DirContextOperations) ctx, clazz),
+                clazz.getSimpleName(),
+                pageSize,
+                pageDelayMs
+        );
+    }
+
+    /**
+     * Executes a paged LDAP search using a custom {@link ContextMapper}, enabling lightweight
+     * attribute-projected queries (via {@code query.attributes(...)}) without full ODM deserialization.
+     */
+    public static <T> List<T> findAllPaged(
+            LdapTemplate ldapTemplate,
+            LdapQuery query,
+            ContextMapper<T> mapper,
+            String resultLabel,
+            int pageSize,
+            long pageDelayMs) {
 
         int effectivePageSize = pageSize > 0 ? pageSize : DEFAULT_PAGE_SIZE;
-        ObjectDirectoryMapper odm = ldapTemplate.getObjectDirectoryMapper();
+        long effectiveDelayMs = Math.max(0L, pageDelayMs);
+        long startMs = System.currentTimeMillis();
+
         String filter = query.filter().encode();
         SearchControls searchControls = new SearchControls();
         searchControls.setSearchScope(
@@ -49,25 +89,64 @@ public final class LdapPagingUtils {
             searchControls.setReturningAttributes(query.attributes());
         }
 
+        // Unwrap PooledContextSource so SingleContextSource obtains a raw LdapContext
+        // that allows setRequestControls() for RFC 2696 paged search cookies.
+        ContextSource targetContextSource = ldapTemplate.getContextSource();
+        if (targetContextSource instanceof PooledContextSource pooled) {
+            targetContextSource = pooled.getContextSource();
+        }
+
+        logger.debug("Starting paged LDAP search: base='{}', type={}, pageSize={}, pageDelayMs={}",
+                LogUtils.sanitize(query.base()), resultLabel, effectivePageSize, effectiveDelayMs);
+
         List<T> results = new ArrayList<>();
+        int[] pageCounter = {0};
+
+        // Keep all pages on one dedicated LDAP connection because AD binds the paging cookie to the connection.
         SingleContextSource.doWithSingleContext(
-                ldapTemplate.getContextSource(),
+                targetContextSource,
                 (LdapOperations operations) -> {
                     PagedResultsDirContextProcessor processor =
                             new PagedResultsDirContextProcessor(effectivePageSize);
                     do {
-                        // Fetch one page and map each DirContextOperations entry to the ODM DTO class
+                        pageCounter[0]++;
+                        long pageStartMs = System.currentTimeMillis();
+
+                        // Fetch one page and map each DirContextOperations entry with the supplied mapper
                         List<T> page = operations.search(
                                 query.base(),
                                 filter,
                                 searchControls,
-                                (ContextMapper<T>) ctx -> odm.mapFromLdapDataEntry((DirContextOperations) ctx, clazz),
+                                mapper,
                                 processor
                         );
-                        results.addAll(page);
+                        for (T item : page) {
+                            if (item != null) {
+                                results.add(item);
+                            }
+                        }
+
                         // Advance using the server-returned cookie until no more pages remain
                         processor = new PagedResultsDirContextProcessor(
                                 effectivePageSize, processor.getCookie());
+
+                        logger.debug("Paged LDAP search page {} fetched {} entries (runningTotal={}, hasMore={}, pageElapsedMs={}) from base='{}'",
+                                pageCounter[0], page.size(), results.size(), processor.hasMore(),
+                                System.currentTimeMillis() - pageStartMs, LogUtils.sanitize(query.base()));
+
+                        // Throttle between pages only when more pages remain (never sleep after the final page)
+                        if (processor.hasMore() && effectiveDelayMs > 0L) {
+                            logger.debug("Sleeping {} ms before fetching page {} from base='{}'",
+                                    effectiveDelayMs, pageCounter[0] + 1, LogUtils.sanitize(query.base()));
+                            try {
+                                Thread.sleep(effectiveDelayMs);
+                            } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
+                                logger.warn("Interrupted while sleeping between LDAP pages for base='{}'",
+                                        LogUtils.sanitize(query.base()));
+                                break;
+                            }
+                        }
                     } while (processor.hasMore());
                     return null;
                 },
@@ -75,6 +154,10 @@ public final class LdapPagingUtils {
                 false,
                 true
         );
+
+        logger.debug("Completed paged LDAP search: base='{}', type={}, pages={}, totalEntries={}, elapsedMs={}",
+                LogUtils.sanitize(query.base()), resultLabel, pageCounter[0],
+                results.size(), System.currentTimeMillis() - startMs);
 
         return results;
     }

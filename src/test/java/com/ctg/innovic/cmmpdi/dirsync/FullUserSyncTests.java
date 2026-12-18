@@ -323,8 +323,6 @@ class FullUserSyncTests {
         assertFalse(liveService.deleteCMMPDIBDOUser(diNative));
         verifyNoInteractions(cmmpdiLdapQueryService);
     }
-<<<<<<< HEAD
-=======
 
     @Test
     void updateReadsAndPreservesTargetMemberOfWhenAttributesChange() throws Exception {
@@ -374,5 +372,4 @@ class FullUserSyncTests {
         assertEquals("cn=TargetGroup1,ou=Group,ou=UATBDOD,ou=BDO,ou=CMMPDI-BDOs", memberOfMod.getAttribute().get(0));
         assertEquals("cn=TargetGroup2,ou=Group,ou=UATBDOD,ou=BDO,ou=CMMPDI-BDOs", memberOfMod.getAttribute().get(1));
     }
->>>>>>> ed02121b419752657d0e4e761bfb10a4daf53c74
 }

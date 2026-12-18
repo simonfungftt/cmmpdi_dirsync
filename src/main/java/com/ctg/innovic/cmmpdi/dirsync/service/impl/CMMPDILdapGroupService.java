@@ -14,6 +14,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.ldap.AttributeInUseException;
 import org.springframework.ldap.NameAlreadyBoundException;
 import org.springframework.ldap.NameNotFoundException;
 import org.springframework.ldap.UncategorizedLdapException;
@@ -31,8 +32,6 @@ import javax.mail.internet.AddressException;
 import javax.mail.internet.InternetAddress;
 import javax.naming.InvalidNameException;
 import javax.naming.Name;
-import javax.naming.directory.Attribute;
-import javax.naming.directory.Attributes;
 import javax.naming.directory.BasicAttribute;
 import javax.naming.directory.DirContext;
 import javax.naming.directory.ModificationItem;
@@ -62,17 +61,21 @@ public class CMMPDILdapGroupService {
     private static final DateTimeFormatter LDAP_TIMESTAMP_FORMAT =
             DateTimeFormatter.ofPattern("yyyyMMddHHmmss.S'Z'").withZone(ZoneOffset.UTC);
 
-    private static final Set<String> SKIP_ON_UPDATE = Set.of(
-            Constants.LdapField.OBJECT_CLASS.toLowerCase(Locale.ROOT),
-            Constants.LdapField.WHEN_CREATED.toLowerCase(Locale.ROOT),
-            Constants.LdapField.CN.toLowerCase(Locale.ROOT)
-    );
+    /** Delay after binding a new group object before adding members one by one (3 seconds). */
+    public static final long DEFAULT_GROUP_CREATE_MEMBER_DELAY_MS = 3000L;
+
+    private enum BindResult {
+        CREATED,
+        ALREADY_EXISTS_SKIPPED,
+        FAILED
+    }
 
     private final boolean executionDryrun;
     private final CMMPDILdapCacheService cmmpdiLdapCacheService;
     private final CMMPCacheService exchangeCacheService;
     private final LdapTemplate ldapTemplate;
     private final CMMPDILdapQueryService cmmpdiLdapQueryService;
+    private long groupCreateMemberDelayMs = DEFAULT_GROUP_CREATE_MEMBER_DELAY_MS;
 
     public CMMPDILdapGroupService(
             @Value("${execution.dryrun:false}") boolean executionDryrun,
@@ -236,21 +239,34 @@ public class CMMPDILdapGroupService {
         setAttributeIfNotBlank(context, Constants.LdapField.PROXY_ADDRESSES,
                 normalizeProxyAddresses(cmmpdiGroup.getProxyAddresses()));
 
+        Set<String> uniqueMembers = new LinkedHashSet<>();
         Collection<Name> members = cmmpdiGroup.getMembers();
         if (members != null && !members.isEmpty()) {
-            Set<String> uniqueMembers = members.stream()
-                    .filter(Objects::nonNull)
-                    .map(Name::toString)
-                    .filter(StringUtils::isNotBlank)
-                    .collect(Collectors.toCollection(LinkedHashSet::new));
-            if (!uniqueMembers.isEmpty()) {
-                context.setAttributeValues(Constants.LdapField.MEMBER, uniqueMembers.toArray(new String[0]));
+            for (Name member : members) {
+                if (member != null && StringUtils.isNotBlank(member.toString())) {
+                    uniqueMembers.add(member.toString().trim());
+                }
             }
         }
 
-        logger.debug("Prepared WGD Group DN='{}', memberCount={}, dryRun={}",
-                LogUtils.sanitize(dn), members != null ? members.size() : 0, executionDryrun);
-        return bindOrUpdateGroup(context, true);
+        logger.debug("Prepared WGD Group DN='{}' (without members initially), memberCount={}, dryRun={}",
+                LogUtils.sanitize(dn), uniqueMembers.size(), executionDryrun);
+
+        if (executionDryrun) {
+            logger.debug("[DryRun] Skipping LDAP bind for WGD Group DN='{}' (would sleep {}ms and add {} member(s) one by one)",
+                    LogUtils.sanitize(dn), groupCreateMemberDelayMs, uniqueMembers.size());
+            return true;
+        }
+
+        BindResult bindResult = bindNewGroupEntry(context);
+        if (bindResult == BindResult.FAILED) {
+            return false;
+        }
+        if (bindResult == BindResult.CREATED && !uniqueMembers.isEmpty()) {
+            sleepAfterGroupCreate(dn);
+            return addMembersOneByOne(dn, uniqueMembers);
+        }
+        return true;
     }
 
     /**
@@ -277,57 +293,6 @@ public class CMMPDILdapGroupService {
 
         return cmmpdiLdapQueryService.deleteCMMPDIBDOObjectByGroup(wgdGroup);
     }
-/*
-    public boolean createCMMPDIGroup(@NotNull CMMPExchangeLdapGroup exchangeGroup)
-            throws InvalidNameException, DirSyncApplicationException {
-        logEntering();
-
-        String smtp = normalizeEmail(exchangeGroup.getMail());
-        String cn = getLocalPart(smtp);
-        if (cn == null) {
-            logger.error("Cannot create BDO group: invalid or missing email '{}'", exchangeGroup.getMail());
-            return false;
-        }
-
-        LdapNameBuilder builder = LdapNameBuilder.newInstance(Constants.LdapOu.BDO);
-        String[] ous = extractOus(Objects.toString(exchangeGroup.getDn(), ""));
-        for (int i = ous.length - 2; i >= 0; i--) {
-            builder.add("ou", ous[i]);
-        }
-
-        Name dn = builder.add("cn", cn).build();
-        logger.debug("Generate BDO Group DN = {}", dn);
-
-        DirContextAdapter context = new DirContextAdapter(dn);
-        context.setUpdateMode(false);
-        context.setAttributeValues(Constants.LdapField.OBJECT_CLASS, new String[]{
-                "top", "posixGroup", "group"
-        });
-        context.setAttributeValues(Constants.LdapField.OU_PATH, buildOuPaths(dn));
-
-        String now = LDAP_TIMESTAMP_FORMAT.format(Instant.now());
-        context.setAttributeValue(Constants.LdapField.MAIL, smtp);
-        // CN must match the RDN value to avoid LDAP Error 64 (Naming Violation)
-        context.setAttributeValue(Constants.LdapField.CN, cn);
-        context.setAttributeValue(Constants.LdapField.DISTINGUISHED_NAME, dn.toString());
-        setAttributeIfNotBlank(context, Constants.LdapField.DISPLAY_NAME, exchangeGroup.getDisplayName());
-        context.setAttributeValue(Constants.LdapField.WHEN_CREATED, now);
-        context.setAttributeValue(Constants.LdapField.WHEN_CHANGED, now);
-        setAttributeIfNotBlank(context, Constants.LdapField.EXTENSION_ATTRIBUTE_7, exchangeGroup.getExtensionAttribute7());
-        setAttributeIfNotBlank(context, Constants.LdapField.HIDE_FROM_ADDRESS_LISTS,
-                toCleanString(exchangeGroup.getMsExchHideFromAddressLists()));
-        setAttributeIfNotBlank(context, Constants.LdapField.PROXY_ADDRESSES,
-                normalizeProxyAddresses(exchangeGroup.getProxyAddresses()));
-
-        List<String> translatedMembers = this.convertMembershipListFromCMMP(exchangeGroup);
-        if (!translatedMembers.isEmpty()) {
-            context.setAttributeValues(Constants.LdapField.MEMBER, translatedMembers.toArray(new String[0]));
-        }
-
-        logger.debug("BDO Group context = {}", context);
-        return bindOrUpdateGroup(context, false);
-    }
-*/
 
     public boolean createCMMPDIGroup(@NotNull CMMPExchangeLdapGroup exchangeGroup)
             throws InvalidNameException, DirSyncApplicationException {
@@ -353,36 +318,38 @@ public class CMMPDILdapGroupService {
             return updateExistingGroupContext(exchangeGroup, existing);
         }
 
-        // 2. Group does not exist — build new entry context
+        // 2. Group does not exist — build new entry context WITHOUT member attributes first
         DirContextAdapter context = buildBdoGroupContext(exchangeGroup, targetDn, smtp, cn);
-        logger.debug("Binding new BDO Group DN='{}', dryRun={}", LogUtils.sanitize(targetDn), executionDryrun);
+        List<String> translatedMembers = this.convertMembershipListFromCMMP(exchangeGroup);
+        logger.debug("Binding new BDO Group DN='{}' (without members initially), memberCount={}, dryRun={}",
+                LogUtils.sanitize(targetDn), translatedMembers.size(), executionDryrun);
 
         if (executionDryrun) {
-            logger.debug("[DryRun] Skipping LDAP bind for BDO Group DN='{}'", LogUtils.sanitize(targetDn));
+            logger.debug("[DryRun] Skipping LDAP bind for BDO Group DN='{}' (would sleep {}ms and add {} member(s) one by one)",
+                    LogUtils.sanitize(targetDn), groupCreateMemberDelayMs, translatedMembers.size());
             return true;
         }
 
+        boolean bound = false;
         try {
             ldapTemplate.bind(context);
-            cmmpdiLdapCacheService.addGroupCache(smtp);
-            return true;
+            bound = true;
         } catch (NameNotFoundException missingParent) {
-            logger.warn("Parent OU missing for '{}'; creating OU hierarchy and retrying bind.", targetDn);
+            logger.warn("Parent OU missing for '{}'; creating OU hierarchy and retrying bind.", LogUtils.sanitize(targetDn));
             try {
                 createParentOuHierarchyIfNotExists(targetDn);
                 ldapTemplate.bind(context);
-                cmmpdiLdapCacheService.addGroupCache(smtp);
-                return true;
+                bound = true;
             } catch (NameAlreadyBoundException e) {
                 return retryUpdateAfterCollision(exchangeGroup, targetDn, smtp, cn);
             } catch (UncategorizedLdapException e) {
                 if (isAlreadyExistsError(e)) {
                     return retryUpdateAfterCollision(exchangeGroup, targetDn, smtp, cn);
                 }
-                logger.error("Failed to bind group '{}' after OU creation: {}", targetDn, e.getMessage(), e);
+                logger.error("Failed to bind group '{}' after OU creation: {}", LogUtils.sanitize(targetDn), e.getMessage(), e);
                 return false;
             } catch (Exception retryEx) {
-                logger.error("Failed to bind group '{}' after OU creation: {}", targetDn, retryEx.getMessage(), retryEx);
+                logger.error("Failed to bind group '{}' after OU creation: {}", LogUtils.sanitize(targetDn), retryEx.getMessage(), retryEx);
                 return false;
             }
         } catch (NameAlreadyBoundException e) {
@@ -392,18 +359,32 @@ public class CMMPDILdapGroupService {
             if (isAlreadyExistsError(e)) {
                 return retryUpdateAfterCollision(exchangeGroup, targetDn, smtp, cn);
             }
-            logger.error("Failed to bind group '{}' (UncategorizedLdapException): {}", targetDn, e.getMessage(), e);
+            logger.error("Failed to bind group '{}' (UncategorizedLdapException): {}", LogUtils.sanitize(targetDn), e.getMessage(), e);
             return false;
         } catch (Exception e) {
-            logger.error("Failed to bind group '{}': {}", targetDn, e.getMessage(), e);
+            logger.error("Failed to bind group '{}': {}", LogUtils.sanitize(targetDn), e.getMessage(), e);
             return false;
         }
+
+        if (!bound) {
+            return false;
+        }
+
+        cmmpdiLdapCacheService.addGroupCache(smtp);
+
+        // 3. Sleep 3 seconds after group creation, then add members one at a time
+        if (!translatedMembers.isEmpty()) {
+            sleepAfterGroupCreate(targetDn);
+            return addMembersOneByOne(targetDn, translatedMembers);
+        }
+        return true;
     }
+
     private DirContextAdapter buildBdoGroupContext(
             CMMPExchangeLdapGroup exchangeGroup,
             Name dn,
             String smtp,
-            String cn) throws DirSyncApplicationException {
+            String cn) {
 
         DirContextAdapter context = new DirContextAdapter(dn);
         context.setUpdateMode(false);
@@ -425,11 +406,7 @@ public class CMMPDILdapGroupService {
         setAttributeIfNotBlank(context, Constants.LdapField.PROXY_ADDRESSES,
                 normalizeProxyAddresses(exchangeGroup.getProxyAddresses()));
 
-        List<String> translatedMembers = this.convertMembershipListFromCMMP(exchangeGroup);
-        if (!translatedMembers.isEmpty()) {
-            context.setAttributeValues(Constants.LdapField.MEMBER, translatedMembers.toArray(new String[0]));
-        }
-
+        // Members are intentionally NOT set during initial bind; they are added one by one after a 3-second delay.
         return context;
     }
 
@@ -535,39 +512,39 @@ public class CMMPDILdapGroupService {
             }
         }
 
-        // Apply ADD before REMOVE in one atomic modify request
-        if (!toAdd.isEmpty()) {
-            BasicAttribute addAttr = new BasicAttribute(Constants.LdapField.MEMBER);
-            toAdd.forEach(addAttr::add);
-            mods.add(new ModificationItem(DirContext.ADD_ATTRIBUTE, addAttr));
-        }
-        if (!toRemove.isEmpty()) {
-            BasicAttribute removeAttr = new BasicAttribute(Constants.LdapField.MEMBER);
-            toRemove.forEach(removeAttr::add);
-            mods.add(new ModificationItem(DirContext.REMOVE_ATTRIBUTE, removeAttr));
-        }
+        boolean membershipChanged = !toAdd.isEmpty() || !toRemove.isEmpty();
 
-        if (mods.isEmpty()) {
-            logger.debug("No changes detected during group upsert for '{}'", existingDn);
+        if (mods.isEmpty() && !membershipChanged) {
+            logger.debug("No changes detected during group upsert for '{}'", LogUtils.sanitize(existingDn));
             return true;
         }
 
-        mods.add(new ModificationItem(DirContext.REPLACE_ATTRIBUTE,
-                new BasicAttribute(Constants.LdapField.WHEN_CHANGED, LDAP_TIMESTAMP_FORMAT.format(Instant.now()))));
+        boolean attrsOk = true;
+        if (!mods.isEmpty()) {
+            mods.add(new ModificationItem(DirContext.REPLACE_ATTRIBUTE,
+                    new BasicAttribute(Constants.LdapField.WHEN_CHANGED, LDAP_TIMESTAMP_FORMAT.format(Instant.now()))));
 
-        mods.forEach(mod -> logger.info("{} {}", existingDn, mod));
+            mods.forEach(mod -> logger.info("{} {}", LogUtils.sanitize(existingDn), mod));
 
-        if (executionDryrun) {
-            return true;
+            if (!executionDryrun) {
+                try {
+                    ldapTemplate.modifyAttributes(existingDn, mods.toArray(new ModificationItem[0]));
+                } catch (Exception e) {
+                    logger.error("Failed to update group attributes for '{}': {}", LogUtils.sanitize(existingDn), e.getMessage(), e);
+                    attrsOk = false;
+                }
+            }
         }
 
-        try {
-            ldapTemplate.modifyAttributes(existingDn, mods.toArray(new ModificationItem[0]));
-            return true;
-        } catch (Exception e) {
-            logger.error("Failed to update group '{}': {}", existingDn, e.getMessage(), e);
-            return false;
+        boolean membersOk = true;
+        if (membershipChanged) {
+            logger.info("Membership changed during group upsert for '{}': +{} added, -{} removed (existing={}, target={})",
+                    LogUtils.sanitize(existingDn), toAdd.size(), toRemove.size(),
+                    existingMembersByKey.size(), targetMembersByKey.size());
+            membersOk = replaceMembersByRemoveAllAndAddOneByOne(existingDn, targetMembersByKey.values(), mods.isEmpty());
         }
+
+        return attrsOk && membersOk;
     }
     // -------------------------------------------------------------------------
     // Update & Membership Sync Workflows
@@ -716,39 +693,39 @@ public class CMMPDILdapGroupService {
             }
         }
 
-        // Apply ADD before REMOVE in one atomic modify request
-        if (!toAdd.isEmpty()) {
-            BasicAttribute addAttr = new BasicAttribute(Constants.LdapField.MEMBER);
-            toAdd.forEach(addAttr::add);
-            mods.add(new ModificationItem(DirContext.ADD_ATTRIBUTE, addAttr));
-        }
-        if (!toRemove.isEmpty()) {
-            BasicAttribute removeAttr = new BasicAttribute(Constants.LdapField.MEMBER);
-            toRemove.forEach(removeAttr::add);
-            mods.add(new ModificationItem(DirContext.REMOVE_ATTRIBUTE, removeAttr));
-        }
+        boolean membershipChanged = !toAdd.isEmpty() || !toRemove.isEmpty();
 
-        if (mods.isEmpty()) {
-            logger.debug("No difference detected for WGD group '{}'", dn);
+        if (mods.isEmpty() && !membershipChanged) {
+            logger.debug("No difference detected for WGD group '{}'", LogUtils.sanitize(dn));
             return true;
         }
 
-        mods.add(new ModificationItem(DirContext.REPLACE_ATTRIBUTE,
-                new BasicAttribute(Constants.LdapField.WHEN_CHANGED, LDAP_TIMESTAMP_FORMAT.format(Instant.now()))));
+        boolean attrsOk = true;
+        if (!mods.isEmpty()) {
+            mods.add(new ModificationItem(DirContext.REPLACE_ATTRIBUTE,
+                    new BasicAttribute(Constants.LdapField.WHEN_CHANGED, LDAP_TIMESTAMP_FORMAT.format(Instant.now()))));
 
-        mods.forEach(mod -> logger.info("{} {}", dn, mod));
+            mods.forEach(mod -> logger.info("{} {}", LogUtils.sanitize(dn), mod));
 
-        if (executionDryrun) {
-            return true;
+            if (!executionDryrun) {
+                try {
+                    ldapTemplate.modifyAttributes(dn, mods.toArray(new ModificationItem[0]));
+                } catch (Exception e) {
+                    logger.error("Failed to update WGD group attributes for '{}': {}", LogUtils.sanitize(dn), e.getMessage(), e);
+                    attrsOk = false;
+                }
+            }
         }
 
-        try {
-            ldapTemplate.modifyAttributes(dn, mods.toArray(new ModificationItem[0]));
-            return true;
-        } catch (Exception e) {
-            logger.error("Failed to update WGD group '{}': {}", dn, e.getMessage(), e);
-            return false;
+        boolean membersOk = true;
+        if (membershipChanged) {
+            logger.info("Membership changed for WGD group '{}': +{} added, -{} removed (existing={}, target={})",
+                    LogUtils.sanitize(dn), toAdd.size(), toRemove.size(),
+                    existingMembersByKey.size(), targetMembersByKey.size());
+            membersOk = replaceMembersByRemoveAllAndAddOneByOne(dn, targetMembersByKey.values(), mods.isEmpty());
         }
+
+        return attrsOk && membersOk;
     }
 
     private boolean updateGroupMembership(
@@ -758,7 +735,7 @@ public class CMMPDILdapGroupService {
 
         Name groupDn = resolveGroupDn(cmmpdiGroup);
         if (groupDn == null) {
-            logger.error("Cannot update group membership: missing DN for email '{}'", cmmpdiGroup.getEmail());
+            logger.error("Cannot update group membership: missing DN for email '{}'", LogUtils.sanitize(cmmpdiGroup.getEmail()));
             return false;
         }
 
@@ -797,43 +774,164 @@ public class CMMPDILdapGroupService {
         }
 
         if (toAdd.isEmpty() && toRemove.isEmpty()) {
-            logger.debug("No membership changes for group '{}' ({} members)", groupDn, existingByKey.size());
+            logger.debug("No membership changes for group '{}' ({} members)", LogUtils.sanitize(groupDn), existingByKey.size());
             return true;
         }
 
         logger.info("Updating membership for group '{}': +{} added, -{} removed (existing={}, target={})",
-                groupDn, toAdd.size(), toRemove.size(), existingByKey.size(), targetByKey.size());
+                LogUtils.sanitize(groupDn), toAdd.size(), toRemove.size(), existingByKey.size(), targetByKey.size());
 
-        // Apply ADD before REMOVE in a single atomic MODIFY request so member count never transiently hits 0
-        List<ModificationItem> mods = new ArrayList<>();
-        if (!toAdd.isEmpty()) {
-            BasicAttribute addAttr = new BasicAttribute(Constants.LdapField.MEMBER);
-            toAdd.forEach(addAttr::add);
-            mods.add(new ModificationItem(DirContext.ADD_ATTRIBUTE, addAttr));
-        }
-        if (!toRemove.isEmpty()) {
-            BasicAttribute removeAttr = new BasicAttribute(Constants.LdapField.MEMBER);
-            toRemove.forEach(removeAttr::add);
-            mods.add(new ModificationItem(DirContext.REMOVE_ATTRIBUTE, removeAttr));
-        }
-        mods.add(new ModificationItem(DirContext.REPLACE_ATTRIBUTE,
-                new BasicAttribute(Constants.LdapField.WHEN_CHANGED, LDAP_TIMESTAMP_FORMAT.format(Instant.now()))));
+        return replaceMembersByRemoveAllAndAddOneByOne(groupDn, targetByKey.values(), true);
+    }
 
-        if (logger.isDebugEnabled()) {
-            mods.forEach(mod -> logger.debug("{} {}", groupDn, mod));
+    // -------------------------------------------------------------------------
+    // Group Member Persistence Helpers (Create Delay + Remove-All / Add-One-By-One)
+    // -------------------------------------------------------------------------
+
+    /**
+     * Allows tests to adjust the post-create sleep duration (default is 3000 ms).
+     */
+    public void setGroupCreateMemberDelayMs(long groupCreateMemberDelayMs) {
+        this.groupCreateMemberDelayMs = Math.max(0L, groupCreateMemberDelayMs);
+    }
+
+    /**
+     * Waits after binding a new group entry before adding members one by one.
+     */
+    protected void sleepAfterGroupCreate(Name groupDn) {
+        if (executionDryrun || groupCreateMemberDelayMs <= 0L) {
+            return;
+        }
+        logger.debug("Sleeping {} ms after creating group '{}' before adding members one by one",
+                groupCreateMemberDelayMs, LogUtils.sanitize(groupDn));
+        try {
+            Thread.sleep(groupCreateMemberDelayMs);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            logger.warn("Interrupted while waiting after creating group '{}'", LogUtils.sanitize(groupDn));
+        }
+    }
+
+    /**
+     * Replaces all members of an existing group by removing all current {@code member} values first,
+     * then adding each target member DN back one at a time.
+     */
+    private boolean replaceMembersByRemoveAllAndAddOneByOne(
+            Name groupDn,
+            Collection<String> targetMembers,
+            boolean updateWhenChanged) {
+
+        Set<String> uniqueTargets = new LinkedHashSet<>();
+        if (targetMembers != null) {
+            for (String memberDn : targetMembers) {
+                if (StringUtils.isNotBlank(memberDn)) {
+                    uniqueTargets.add(memberDn.trim());
+                }
+            }
+        }
+
+        logger.info("Replacing members for group '{}': removing all existing members, then adding {} member(s) one by one (dryRun={})",
+                LogUtils.sanitize(groupDn), uniqueTargets.size(), executionDryrun);
+
+        if (executionDryrun) {
+            logger.debug("[DryRun] Would remove all members and add {} member(s) one by one for group '{}'",
+                    uniqueTargets.size(), LogUtils.sanitize(groupDn));
+            return true;
+        }
+
+        if (!removeAllMembers(groupDn)) {
+            return false;
+        }
+
+        boolean allAdded = addMembersOneByOne(groupDn, uniqueTargets);
+
+        if (updateWhenChanged) {
+            try {
+                ModificationItem whenChangedMod = new ModificationItem(
+                        DirContext.REPLACE_ATTRIBUTE,
+                        new BasicAttribute(Constants.LdapField.WHEN_CHANGED, LDAP_TIMESTAMP_FORMAT.format(Instant.now()))
+                );
+                ldapTemplate.modifyAttributes(groupDn, new ModificationItem[]{whenChangedMod});
+            } catch (Exception e) {
+                logger.warn("Updated members for group '{}' but failed to update whenChanged: {}",
+                        LogUtils.sanitize(groupDn), e.getMessage());
+            }
+        }
+
+        return allAdded;
+    }
+
+    /**
+     * Clears all values of the {@code member} attribute on the given group using a valueless REPLACE_ATTRIBUTE.
+     */
+    private boolean removeAllMembers(Name groupDn) {
+        if (executionDryrun) {
+            logger.debug("[DryRun] Would remove all members from group '{}'", LogUtils.sanitize(groupDn));
+            return true;
+        }
+        try {
+            ModificationItem clearMembersMod = new ModificationItem(
+                    DirContext.REPLACE_ATTRIBUTE,
+                    new BasicAttribute(Constants.LdapField.MEMBER)
+            );
+            ldapTemplate.modifyAttributes(groupDn, new ModificationItem[]{clearMembersMod});
+            logger.debug("Removed all members from group '{}'", LogUtils.sanitize(groupDn));
+            return true;
+        } catch (Exception e) {
+            logger.error("Failed to remove all members from group '{}': {}",
+                    LogUtils.sanitize(groupDn), e.getMessage(), e);
+            return false;
+        }
+    }
+
+    /**
+     * Adds each member DN to the group in its own individual LDAP ADD_ATTRIBUTE call.
+     */
+    private boolean addMembersOneByOne(Name groupDn, Collection<String> memberDns) {
+        if (memberDns == null || memberDns.isEmpty()) {
+            return true;
+        }
+
+        Set<String> uniqueMembers = new LinkedHashSet<>();
+        for (String memberDn : memberDns) {
+            if (StringUtils.isNotBlank(memberDn)) {
+                uniqueMembers.add(memberDn.trim());
+            }
+        }
+        if (uniqueMembers.isEmpty()) {
+            return true;
         }
 
         if (executionDryrun) {
+            logger.debug("[DryRun] Would add {} member(s) one by one to group '{}'",
+                    uniqueMembers.size(), LogUtils.sanitize(groupDn));
             return true;
         }
 
-        try {
-            ldapTemplate.modifyAttributes(groupDn, mods.toArray(new ModificationItem[0]));
-            return true;
-        } catch (Exception e) {
-            logger.error("Failed to update membership for group '{}': {}", groupDn, e.getMessage(), e);
-            return false;
+        boolean allSucceeded = true;
+        int addedCount = 0;
+        for (String memberDn : uniqueMembers) {
+            try {
+                ModificationItem addMod = new ModificationItem(
+                        DirContext.ADD_ATTRIBUTE,
+                        new BasicAttribute(Constants.LdapField.MEMBER, memberDn)
+                );
+                ldapTemplate.modifyAttributes(groupDn, new ModificationItem[]{addMod});
+                addedCount++;
+                logger.debug("Added member '{}' to group '{}'", LogUtils.sanitize(memberDn), LogUtils.sanitize(groupDn));
+            } catch (AttributeInUseException alreadyPresent) {
+                logger.debug("Member '{}' already present on group '{}'; continuing",
+                        LogUtils.sanitize(memberDn), LogUtils.sanitize(groupDn));
+            } catch (Exception e) {
+                logger.error("Failed to add member '{}' to group '{}': {}",
+                        LogUtils.sanitize(memberDn), LogUtils.sanitize(groupDn), e.getMessage(), e);
+                allSucceeded = false;
+            }
         }
+
+        logger.info("Finished adding members one by one to group '{}': {}/{} succeeded",
+                LogUtils.sanitize(groupDn), addedCount, uniqueMembers.size());
+        return allSucceeded;
     }
 
     // -------------------------------------------------------------------------
@@ -915,104 +1013,51 @@ public class CMMPDILdapGroupService {
     // Bind / Upsert / OU Hierarchy Helpers
     // -------------------------------------------------------------------------
 
-    private boolean bindOrUpdateGroup(DirContextAdapter context, boolean skipIfExists) {
+    private BindResult bindNewGroupEntry(DirContextAdapter context) {
         if (executionDryrun) {
-            return true;
+            return BindResult.CREATED;
         }
 
         try {
             ldapTemplate.bind(context);
-            return true;
+            return BindResult.CREATED;
         } catch (NameNotFoundException missingParent) {
             logger.warn("Parent OU missing while binding group '{}'; creating parent OU hierarchy and retrying.",
-                    context.getDn());
+                    LogUtils.sanitize(context.getDn()));
             try {
                 createParentOuHierarchyIfNotExists(context.getDn());
                 ldapTemplate.bind(context);
-                return true;
+                return BindResult.CREATED;
             } catch (NameAlreadyBoundException e) {
-                return handleExistingGroupOnBind(context, skipIfExists);
+                logger.info("Group '{}' already exists; skipping creation.", LogUtils.sanitize(context.getDn()));
+                return BindResult.ALREADY_EXISTS_SKIPPED;
             } catch (UncategorizedLdapException e) {
                 if (isAlreadyExistsError(e)) {
-                    return handleExistingGroupOnBind(context, skipIfExists);
+                    logger.info("Group '{}' already exists; skipping creation.", LogUtils.sanitize(context.getDn()));
+                    return BindResult.ALREADY_EXISTS_SKIPPED;
                 }
-                logger.error("Failed to bind group '{}' after OU creation: {}", context.getDn(), e.getMessage(), e);
-                return false;
+                logger.error("Failed to bind group '{}' after OU creation: {}",
+                        LogUtils.sanitize(context.getDn()), e.getMessage(), e);
+                return BindResult.FAILED;
             } catch (Exception retryEx) {
                 logger.error("Failed to bind group '{}' after OU creation: {}",
-                        context.getDn(), retryEx.getMessage(), retryEx);
-                return false;
+                        LogUtils.sanitize(context.getDn()), retryEx.getMessage(), retryEx);
+                return BindResult.FAILED;
             }
         } catch (NameAlreadyBoundException e) {
-            return handleExistingGroupOnBind(context, skipIfExists);
+            logger.info("Group '{}' already exists; skipping creation.", LogUtils.sanitize(context.getDn()));
+            return BindResult.ALREADY_EXISTS_SKIPPED;
         } catch (UncategorizedLdapException e) {
             if (isAlreadyExistsError(e)) {
-                return handleExistingGroupOnBind(context, skipIfExists);
+                logger.info("Group '{}' already exists; skipping creation.", LogUtils.sanitize(context.getDn()));
+                return BindResult.ALREADY_EXISTS_SKIPPED;
             }
             logger.error("Failed to bind group '{}' (UncategorizedLdapException): {}",
-                    context.getDn(), e.getMessage(), e);
-            return false;
+                    LogUtils.sanitize(context.getDn()), e.getMessage(), e);
+            return BindResult.FAILED;
         } catch (Exception e) {
-            logger.error("Failed to bind group '{}': {}", context.getDn(), e.getMessage(), e);
-            return false;
-        }
-    }
-
-    private boolean handleExistingGroupOnBind(DirContextAdapter context, boolean skipIfExists) {
-        if (skipIfExists) {
-            logger.info("Group '{}' already exists; skipping update as requested.", context.getDn());
-            return true;
-        }
-
-        try {
-            DirContextOperations existing = findExistingGroup(context);
-            if (existing == null) {
-                logger.error("Server reported group '{}' already exists, but lookup returned no match.",
-                        context.getDn());
-                return false;
-            }
-
-            Attributes attrs = context.getAttributes();
-            for (Attribute attr : Collections.list(attrs.getAll())) {
-                String name = attr.getID();
-                if (SKIP_ON_UPDATE.contains(name.toLowerCase(Locale.ROOT))) {
-                    continue;
-                }
-                List<?> values = Collections.list(attr.getAll());
-                existing.setAttributeValues(name, values.isEmpty() ? null : values.toArray());
-            }
-
-            logger.debug("Updating existing LDAP group context at DN '{}'", existing.getDn());
-            ldapTemplate.modifyAttributes(existing);
-            return true;
-        } catch (Exception e) {
-            logger.error("Failed to update existing group '{}': {}", context.getDn(), e.getMessage(), e);
-            return false;
-        }
-    }
-
-    private DirContextOperations findExistingGroup(DirContextAdapter context) {
-        try {
-            return ldapTemplate.lookupContext(context.getDn());
-        } catch (NameNotFoundException notFoundAtTargetDn) {
-            String cn = context.getStringAttribute(Constants.LdapField.CN);
-            if (StringUtils.isBlank(cn)) {
-                return null;
-            }
-            LdapQuery query = LdapQueryBuilder.query()
-                    .where(Constants.LdapField.OBJECT_CLASS).is("group")
-                    .and(Constants.LdapField.CN).is(cn);
-            List<DirContextOperations> matches = ldapTemplate.search(
-                    query,
-                    (ContextMapper<DirContextOperations>) ctx -> (DirContextOperations) ctx
-            );
-            if (matches.isEmpty()) {
-                return null;
-            }
-            Name existingDn = matches.get(0).getDn();
-            logger.warn("Group cn='{}' already exists under different DN '{}' (target was '{}'); updating in place.",
-                    cn, existingDn, context.getDn());
-            return ldapTemplate.lookupContext(existingDn);
+            logger.error("Failed to bind group '{}': {}", LogUtils.sanitize(context.getDn()), e.getMessage(), e);
+            return BindResult.FAILED;
         }
     }
 

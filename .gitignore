@@ -38,3 +38,4 @@ logs/
 debug/
 backupdata/
 data_sync_state.txt
+*.lock

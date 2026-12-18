@@ -125,8 +125,10 @@ public class ApplicationConfig {
 
     /**
      * Builds a {@link DefaultDirContextValidator} with a 5-second search time limit
-     * (default 500ms is too short for remote LDAPS) and WARN-level failure logging so
-     * connection/TLS/permission root causes are visible without enabling global DEBUG.
+     * and WARN-level failure logging. If the LDAP connection/bind is alive but the root
+     * suffix denies read/search access (e.g. {@link javax.naming.NoPermissionException}
+     * or {@link javax.naming.NameNotFoundException}), the context is still treated as valid
+     * so {@code testOnBorrow=true} does not fail with {@code Unable to validate object}.
      */
     private DefaultDirContextValidator createDirContextValidator(String poolName) {
         DefaultDirContextValidator validator = new DefaultDirContextValidator() {
@@ -135,18 +137,12 @@ public class ApplicationConfig {
                     org.springframework.ldap.pool2.DirContextType contextType,
                     javax.naming.directory.DirContext dirContext) {
                 try {
-                    javax.naming.NamingEnumeration<?> results = dirContext.search(
-                            getBase(), getFilter(), getSearchControls());
-                    try {
-                        if (results.hasMore()) {
-                            return true;
-                        }
-                        logger.warn("{} LDAP DirContext validation returned 0 entries (base='{}', filter='{}')",
-                                poolName, getBase(), getFilter());
-                        return false;
-                    } finally {
-                        results.close();
-                    }
+                    dirContext.getAttributes("", new String[]{"objectClass"});
+                    return true;
+                } catch (javax.naming.NoPermissionException | javax.naming.NameNotFoundException e) {
+                    logger.debug("{} LDAP root suffix check returned {} (connection is alive): {}",
+                            poolName, e.getClass().getSimpleName(), e.getMessage());
+                    return true;
                 } catch (Exception e) {
                     logger.warn("{} LDAP DirContext validation failed: {}", poolName, e.getMessage(), e);
                     return false;

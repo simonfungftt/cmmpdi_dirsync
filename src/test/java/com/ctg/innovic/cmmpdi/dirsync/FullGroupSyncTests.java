@@ -123,4 +123,134 @@ class FullGroupSyncTests {
         verify(cmmpdiLdapQueryService).deleteCMMPDIBDOObjectByGroup(target);
         verify(cmmpdiLdapCacheService).removeGroupCache(target);
     }
+
+    @Test
+    void createGroupBindsWithoutMembersSleepsAndAddsMembersOneByOne() throws Exception {
+        java.util.List<String> events = new java.util.ArrayList<>();
+        CMMPDILdapGroupService service = new CMMPDILdapGroupService(
+                false, cmmpdiLdapCacheService, exchangeCacheService, ldapTemplate, cmmpdiLdapQueryService) {
+            @Override
+            protected void sleepAfterGroupCreate(javax.naming.Name groupDn) {
+                events.add("sleep:" + groupDn);
+            }
+        };
+
+        CMMPExchangeLdapGroup exchangeGroup = new CMMPExchangeLdapGroup();
+        exchangeGroup.setMail("team@example.com");
+        exchangeGroup.setDisplayName("Team Group");
+        exchangeGroup.setDnString("CN=Team,OU=Groups,OU=UATBDOD,OU=CMMPBDOs");
+        exchangeGroup.setMemberDNs(List.of(
+                "CN=alice,OU=Users,OU=UATBDOD,OU=CMMPBDOs",
+                "CN=bob,OU=Users,OU=UATBDOD,OU=CMMPBDOs"
+        ));
+
+        com.ctg.innovic.cmmpdi.dirsync.dto.CMMPDILdapUser alice = new com.ctg.innovic.cmmpdi.dirsync.dto.CMMPDILdapUser();
+        alice.setDn(new LdapName("cn=alice,ou=User,ou=UATBDOD,ou=BDO,ou=CMMPDI-BDOs"));
+        com.ctg.innovic.cmmpdi.dirsync.dto.CMMPDILdapUser bob = new com.ctg.innovic.cmmpdi.dirsync.dto.CMMPDILdapUser();
+        bob.setDn(new LdapName("cn=bob,ou=User,ou=UATBDOD,ou=BDO,ou=CMMPDI-BDOs"));
+
+        when(ldapTemplate.lookupContext(any(javax.naming.Name.class)))
+                .thenThrow(new org.springframework.ldap.NameNotFoundException("Not found"));
+        when(ldapTemplate.search(any(org.springframework.ldap.query.LdapQuery.class),
+                any(org.springframework.ldap.core.ContextMapper.class)))
+                .thenReturn(List.of());
+        when(exchangeCacheService.lookupSmtpByCMMPDN("CN=alice,OU=Users,OU=UATBDOD,OU=CMMPBDOs"))
+                .thenReturn("alice@example.com");
+        when(exchangeCacheService.lookupSmtpByCMMPDN("CN=bob,OU=Users,OU=UATBDOD,OU=CMMPBDOs"))
+                .thenReturn("bob@example.com");
+        when(cmmpdiLdapCacheService.getCMMPDIUserDnBySMTP("alice@example.com")).thenReturn(alice);
+        when(cmmpdiLdapCacheService.getCMMPDIUserDnBySMTP("bob@example.com")).thenReturn(bob);
+
+        doAnswer(inv -> {
+            org.springframework.ldap.core.DirContextAdapter ctx = inv.getArgument(0);
+            assertNull(ctx.getStringAttributes("member"), "Initial bind must not include member attribute");
+            events.add("bind:" + ctx.getDn());
+            return null;
+        }).when(ldapTemplate).bind(any(org.springframework.ldap.core.DirContextOperations.class));
+
+        doAnswer(inv -> {
+            javax.naming.directory.ModificationItem[] mods = inv.getArgument(1);
+            assertEquals(1, mods.length);
+            assertEquals(javax.naming.directory.DirContext.ADD_ATTRIBUTE, mods[0].getModificationOp());
+            assertEquals("member", mods[0].getAttribute().getID());
+            assertEquals(1, mods[0].getAttribute().size());
+            events.add("add:" + mods[0].getAttribute().get());
+            return null;
+        }).when(ldapTemplate).modifyAttributes(any(javax.naming.Name.class), any(javax.naming.directory.ModificationItem[].class));
+
+        assertTrue(service.createCMMPDIGroup(exchangeGroup));
+
+        assertEquals(4, events.size());
+        assertTrue(events.get(0).startsWith("bind:"));
+        assertTrue(events.get(1).startsWith("sleep:"));
+        assertEquals("add:cn=alice,ou=User,ou=UATBDOD,ou=BDO,ou=CMMPDI-BDOs", events.get(2));
+        assertEquals("add:cn=bob,ou=User,ou=UATBDOD,ou=BDO,ou=CMMPDI-BDOs", events.get(3));
+    }
+
+    @Test
+    void updateGroupMembershipRemovesAllMembersThenAddsBackOneByOne() throws Exception {
+        CMMPDILdapGroupService service = new CMMPDILdapGroupService(
+                false, cmmpdiLdapCacheService, exchangeCacheService, ldapTemplate, cmmpdiLdapQueryService);
+
+        CMMPExchangeLdapGroup exchangeGroup = new CMMPExchangeLdapGroup();
+        exchangeGroup.setMail("team@example.com");
+        exchangeGroup.setDisplayName("Team Group");
+        exchangeGroup.setMemberDNs(List.of(
+                "CN=alice,OU=Users,OU=UATBDOD,OU=CMMPBDOs",
+                "CN=carol,OU=Users,OU=UATBDOD,OU=CMMPBDOs"
+        ));
+
+        CMMPDILdapGroup existingDiGroup = new CMMPDILdapGroup();
+        existingDiGroup.setEmail("team@example.com");
+        existingDiGroup.setDisplayName("Team Group");
+        existingDiGroup.setHideFromAddressLists("FALSE");
+        existingDiGroup.setDn(new LdapName("cn=team,ou=Group,ou=UATBDOD,ou=BDO,ou=CMMPDI-BDOs"));
+        existingDiGroup.setMembers(new java.util.LinkedHashSet<>(List.of(
+                new LdapName("cn=alice,ou=User,ou=UATBDOD,ou=BDO,ou=CMMPDI-BDOs"),
+                new LdapName("cn=bob,ou=User,ou=UATBDOD,ou=BDO,ou=CMMPDI-BDOs")
+        )));
+
+        com.ctg.innovic.cmmpdi.dirsync.dto.CMMPDILdapUser alice = new com.ctg.innovic.cmmpdi.dirsync.dto.CMMPDILdapUser();
+        alice.setDn(new LdapName("cn=alice,ou=User,ou=UATBDOD,ou=BDO,ou=CMMPDI-BDOs"));
+        com.ctg.innovic.cmmpdi.dirsync.dto.CMMPDILdapUser carol = new com.ctg.innovic.cmmpdi.dirsync.dto.CMMPDILdapUser();
+        carol.setDn(new LdapName("cn=carol,ou=User,ou=UATBDOD,ou=BDO,ou=CMMPDI-BDOs"));
+
+        when(cmmpdiLdapCacheService.getCMMPDIUserDnBySMTP("team@example.com")).thenReturn(null);
+        when(cmmpdiLdapCacheService.getCMMPDIGroupDnBySMTP("team@example.com")).thenReturn(existingDiGroup);
+        when(exchangeCacheService.lookupSmtpByCMMPDN("CN=alice,OU=Users,OU=UATBDOD,OU=CMMPBDOs"))
+                .thenReturn("alice@example.com");
+        when(exchangeCacheService.lookupSmtpByCMMPDN("CN=carol,OU=Users,OU=UATBDOD,OU=CMMPBDOs"))
+                .thenReturn("carol@example.com");
+        when(cmmpdiLdapCacheService.getCMMPDIUserDnBySMTP("alice@example.com")).thenReturn(alice);
+        when(cmmpdiLdapCacheService.getCMMPDIUserDnBySMTP("carol@example.com")).thenReturn(carol);
+
+        java.util.List<javax.naming.directory.ModificationItem[]> capturedMods = new java.util.ArrayList<>();
+        doAnswer(inv -> {
+            capturedMods.add(inv.getArgument(1));
+            return null;
+        }).when(ldapTemplate).modifyAttributes(any(javax.naming.Name.class), any(javax.naming.directory.ModificationItem[].class));
+
+        assertTrue(service.createOrUpdateCMMPDIGroup(exchangeGroup));
+
+        // 1: remove all members (REPLACE_ATTRIBUTE with empty member)
+        // 2: add alice
+        // 3: add carol
+        // 4: update whenChanged
+        assertEquals(4, capturedMods.size());
+
+        assertEquals(javax.naming.directory.DirContext.REPLACE_ATTRIBUTE, capturedMods.get(0)[0].getModificationOp());
+        assertEquals("member", capturedMods.get(0)[0].getAttribute().getID());
+        assertEquals(0, capturedMods.get(0)[0].getAttribute().size());
+
+        assertEquals(javax.naming.directory.DirContext.ADD_ATTRIBUTE, capturedMods.get(1)[0].getModificationOp());
+        assertEquals("member", capturedMods.get(1)[0].getAttribute().getID());
+        assertEquals("cn=alice,ou=User,ou=UATBDOD,ou=BDO,ou=CMMPDI-BDOs", capturedMods.get(1)[0].getAttribute().get());
+
+        assertEquals(javax.naming.directory.DirContext.ADD_ATTRIBUTE, capturedMods.get(2)[0].getModificationOp());
+        assertEquals("member", capturedMods.get(2)[0].getAttribute().getID());
+        assertEquals("cn=carol,ou=User,ou=UATBDOD,ou=BDO,ou=CMMPDI-BDOs", capturedMods.get(2)[0].getAttribute().get());
+
+        assertEquals(javax.naming.directory.DirContext.REPLACE_ATTRIBUTE, capturedMods.get(3)[0].getModificationOp());
+        assertEquals("whenChanged", capturedMods.get(3)[0].getAttribute().getID());
+    }
 }

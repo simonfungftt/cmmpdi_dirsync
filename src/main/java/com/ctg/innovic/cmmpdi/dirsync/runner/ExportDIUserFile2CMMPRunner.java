@@ -2,8 +2,6 @@ package com.ctg.innovic.cmmpdi.dirsync.runner;
 
 import com.ctg.innovic.cmmpdi.dirsync.dto.CMMPDILdapUser;
 import com.ctg.innovic.cmmpdi.dirsync.service.impl.CMMPDILdapCacheService;
-import com.ctg.innovic.cmmpdi.dirsync.service.impl.CMMPDILdapGroupService;
-import com.ctg.innovic.cmmpdi.dirsync.service.impl.CMMPDILdapUserService;
 import com.ctg.innovic.cmmpdi.dirsync.utils.Constants;
 import com.ctg.innovic.cmmpdi.dirsync.utils.LogUtils;
 import org.apache.logging.log4j.Level;
@@ -20,17 +18,9 @@ public class ExportDIUserFile2CMMPRunner implements ApplicationRunner {
 
     private static Logger logger = LogManager.getLogger(ExportDIUserFile2CMMPRunner.class);
 
-    private final CMMPDILdapUserService ningtonLdapUserService;
-    private final CMMPDILdapGroupService ningtonLdapGroupService;
     private final CMMPDILdapCacheService cmmpdiLdapCacheService;
 
-    public ExportDIUserFile2CMMPRunner(
-            CMMPDILdapUserService ningtonLdapUserService,
-            CMMPDILdapGroupService ningtonLdapGroupService,
-            CMMPDILdapCacheService cmmpdiLdapCacheService) {
-
-        this.ningtonLdapUserService = ningtonLdapUserService;
-        this.ningtonLdapGroupService = ningtonLdapGroupService;
+    public ExportDIUserFile2CMMPRunner(CMMPDILdapCacheService cmmpdiLdapCacheService) {
         this.cmmpdiLdapCacheService = cmmpdiLdapCacheService;
     }
 

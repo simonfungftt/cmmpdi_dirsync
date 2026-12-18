@@ -246,7 +246,10 @@ public class CMMPDILdapQueryService {
                 LogUtils.getCurrentClassName(), LogUtils.getCurrentMethodName(), LogUtils.sanitize(email));
 
         List<CMMPDILdapGroup> _result = ldapTemplate.find(
-                LdapQueryBuilder.query().where("mail").is(email),
+                LdapQueryBuilder.query()
+                        .base(Constants.LdapOu.BDO)
+                        .where(Constants.LdapField.OBJECT_CLASS).is("group")
+                        .and(Constants.LdapField.MAIL).is(email),
                 CMMPDILdapGroup.class
         );
         logger.debug("findGroupByEmail for '{}' returned {} record(s)",
