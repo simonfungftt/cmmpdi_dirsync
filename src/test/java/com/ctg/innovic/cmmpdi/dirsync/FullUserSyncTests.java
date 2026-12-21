@@ -372,4 +372,38 @@ class FullUserSyncTests {
         assertEquals("cn=TargetGroup1,ou=Group,ou=UATBDOD,ou=BDO,ou=CMMPDI-BDOs", memberOfMod.getAttribute().get(0));
         assertEquals("cn=TargetGroup2,ou=Group,ou=UATBDOD,ou=BDO,ou=CMMPDI-BDOs", memberOfMod.getAttribute().get(1));
     }
+
+    @Test
+    void telephoneSyntaxValidationSkipsInvalidValuesAndPreservesValidOnes() throws Exception {
+        assertTrue(CMMPDILdapUserService.isValidApacheDsTelephoneNumber("+852 2345-6789"));
+        assertTrue(CMMPDILdapUserService.isValidApacheDsTelephoneNumber("(852) 2345 6789"));
+        assertTrue(CMMPDILdapUserService.isValidApacheDsTelephoneNumber("23456789"));
+        assertFalse(CMMPDILdapUserService.isValidApacheDsTelephoneNumber("(DAA)221"));
+        assertFalse(CMMPDILdapUserService.isValidApacheDsTelephoneNumber("N/A"));
+        assertFalse(CMMPDILdapUserService.isValidApacheDsTelephoneNumber("---"));
+
+        CMMPDILdapUserService service = new CMMPDILdapUserService(
+                false, ldapTemplate, cmmpdiLdapCacheService, cmmpdiLdapQueryService);
+
+        CMMPExchangeLdapUser exchangeUser = new CMMPExchangeLdapUser();
+        exchangeUser.setMail("akkwong@ogcio.gov.hk");
+        exchangeUser.setDisplayName("Andy KK WONG/DPO");
+        exchangeUser.setDnString("CN=akkwong,OU=Users,OU=ITB-DPO,OU=CMMPBDOs");
+        exchangeUser.setTelephoneNumber("+852 2345-6789");
+        exchangeUser.setHomePhone("Ext 100");
+        exchangeUser.setPager("(DAA)221");
+
+        when(cmmpdiLdapCacheService.getCMMPDIUserDnBySMTP("akkwong@ogcio.gov.hk")).thenReturn(null);
+        when(cmmpdiLdapCacheService.getCMMPDIGroupDnBySMTP("akkwong@ogcio.gov.hk")).thenReturn(null);
+
+        assertTrue(service.createOrUpdateCMMPDIUser(exchangeUser));
+
+        ArgumentCaptor<DirContextAdapter> contextCaptor = ArgumentCaptor.forClass(DirContextAdapter.class);
+        verify(ldapTemplate, atLeastOnce()).bind(contextCaptor.capture());
+        DirContextAdapter userContext = contextCaptor.getAllValues().get(contextCaptor.getAllValues().size() - 1);
+
+        assertEquals("+852 2345-6789", userContext.getStringAttribute("telephoneNumber"));
+        assertNull(userContext.getStringAttribute("homePhone"), "Invalid homePhone should be skipped");
+        assertNull(userContext.getStringAttribute("pager"), "Invalid pager '(DAA)221' should be skipped");
+    }
 }

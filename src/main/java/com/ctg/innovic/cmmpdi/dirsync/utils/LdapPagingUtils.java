@@ -108,7 +108,7 @@ public final class LdapPagingUtils {
                 (LdapOperations operations) -> {
                     PagedResultsDirContextProcessor processor =
                             new PagedResultsDirContextProcessor(effectivePageSize);
-                    do {
+                    while (true) {
                         pageCounter[0]++;
                         long pageStartMs = System.currentTimeMillis();
 
@@ -126,16 +126,29 @@ public final class LdapPagingUtils {
                             }
                         }
 
-                        // Advance using the server-returned cookie until no more pages remain
+                        // Check hasMore and non-empty cookie on the COMPLETED processor BEFORE constructing the next one
+                        // (the PagedResultsDirContextProcessor constructor always resets more=true).
+                        byte[] nextCookieBytes = processor.getCookie() != null
+                                ? processor.getCookie().getCookie()
+                                : null;
+                        boolean hasMore = processor.hasMore()
+                                && nextCookieBytes != null
+                                && nextCookieBytes.length > 0;
+
+                        logger.debug("Paged LDAP search page {} fetched {} entries (runningTotal={}, hasMore={}, pageElapsedMs={}) from base='{}'",
+                                pageCounter[0], page.size(), results.size(), hasMore,
+                                System.currentTimeMillis() - pageStartMs, LogUtils.sanitize(query.base()));
+
+                        if (!hasMore) {
+                            break;
+                        }
+
+                        // Advance using the server-returned cookie for the next page
                         processor = new PagedResultsDirContextProcessor(
                                 effectivePageSize, processor.getCookie());
 
-                        logger.debug("Paged LDAP search page {} fetched {} entries (runningTotal={}, hasMore={}, pageElapsedMs={}) from base='{}'",
-                                pageCounter[0], page.size(), results.size(), processor.hasMore(),
-                                System.currentTimeMillis() - pageStartMs, LogUtils.sanitize(query.base()));
-
                         // Throttle between pages only when more pages remain (never sleep after the final page)
-                        if (processor.hasMore() && effectiveDelayMs > 0L) {
+                        if (effectiveDelayMs > 0L) {
                             logger.debug("Sleeping {} ms before fetching page {} from base='{}'",
                                     effectiveDelayMs, pageCounter[0] + 1, LogUtils.sanitize(query.base()));
                             try {
@@ -147,7 +160,7 @@ public final class LdapPagingUtils {
                                 break;
                             }
                         }
-                    } while (processor.hasMore());
+                    }
                     return null;
                 },
                 true,

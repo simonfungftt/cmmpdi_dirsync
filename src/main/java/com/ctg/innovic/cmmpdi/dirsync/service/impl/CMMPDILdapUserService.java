@@ -55,6 +55,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 @Service
@@ -63,6 +64,13 @@ public class CMMPDILdapUserService {
     private static final Logger logger = LogManager.getLogger(CMMPDILdapUserService.class);
     private static final DateTimeFormatter LDAP_TIMESTAMP_FORMAT =
             DateTimeFormatter.ofPattern("yyyyMMddHHmmss.S'Z'").withZone(ZoneOffset.UTC);
+
+    /**
+     * Matches ApacheDS's TelephoneNumberSyntaxChecker (OID 1.3.6.1.4.1.1466.115.121.1.50):
+     * optional leading '+', digits, spaces, hyphens, parentheses, commas, and slashes (no letters).
+     */
+    private static final Pattern APACHEDS_TELEPHONE_PATTERN =
+            Pattern.compile("^\\s*\\+?\\s*(?:\\([0-9\\- ,/]+\\)|[0-9\\- ,/]+)+\\s*$");
 
     private static final Set<String> SKIP_ON_UPDATE = Set.of(
             Constants.LdapField.OBJECT_CLASS.toLowerCase(Locale.ROOT),
@@ -365,8 +373,9 @@ public class CMMPDILdapUserService {
                 toCleanString(bdoUser.getFirstName()), toCleanString(existing.getStringAttribute(Constants.LdapField.GIVEN_NAME)));
         addDiffIfChanged(mods, Constants.LdapField.DISPLAY_NAME,
                 toCleanString(bdoUser.getDisplayName()), toCleanString(existing.getStringAttribute(Constants.LdapField.DISPLAY_NAME)));
-        addDiffIfChanged(mods, Constants.LdapField.TELEPHONE_NUMBER,
-                toCleanString(bdoUser.getTelephoneNumber()), toCleanString(existing.getStringAttribute(Constants.LdapField.TELEPHONE_NUMBER)));
+        addTelephoneDiffIfChanged(mods, Constants.LdapField.TELEPHONE_NUMBER,
+                toCleanString(bdoUser.getTelephoneNumber()),
+                toCleanString(existing.getStringAttribute(Constants.LdapField.TELEPHONE_NUMBER)), smtp);
         addDiffIfChanged(mods, Constants.LdapField.TITLE,
                 toCleanString(bdoUser.getTitle()), toCleanString(existing.getStringAttribute(Constants.LdapField.TITLE)));
         addDiffIfChanged(mods, Constants.LdapField.PHYSICAL_DELIVERY_OFFICE_NAME,
@@ -378,10 +387,12 @@ public class CMMPDILdapUserService {
                 toCleanString(bdoUser.getDepartment()), toCleanString(existing.getStringAttribute(Constants.LdapField.DEPARTMENT)));
         addDiffIfChanged(mods, Constants.LdapField.POST_OFFICE_BOX,
                 toCleanString(bdoUser.getPostOfficeBox()), toCleanString(existing.getStringAttribute(Constants.LdapField.POST_OFFICE_BOX)));
-        addDiffIfChanged(mods, Constants.LdapField.HOME_PHONE,
-                toCleanString(bdoUser.getHomePhone()), toCleanString(existing.getStringAttribute(Constants.LdapField.HOME_PHONE)));
-        addDiffIfChanged(mods, Constants.LdapField.PAGER,
-                toCleanString(bdoUser.getPager()), toCleanString(existing.getStringAttribute(Constants.LdapField.PAGER)));
+        addTelephoneDiffIfChanged(mods, Constants.LdapField.HOME_PHONE,
+                toCleanString(bdoUser.getHomePhone()),
+                toCleanString(existing.getStringAttribute(Constants.LdapField.HOME_PHONE)), smtp);
+        addTelephoneDiffIfChanged(mods, Constants.LdapField.PAGER,
+                toCleanString(bdoUser.getPager()),
+                toCleanString(existing.getStringAttribute(Constants.LdapField.PAGER)), smtp);
         addDiffIfChanged(mods, Constants.LdapField.WWW_HOME_PAGE,
                 toCleanString(bdoUser.getwWWHomePage()), toCleanString(existing.getStringAttribute(Constants.LdapField.WWW_HOME_PAGE)));
         addDiffIfChanged(mods, Constants.LdapField.COUNTRY_CODE,
@@ -528,9 +539,10 @@ public class CMMPDILdapUserService {
                 toCleanString(exchangeUser.getGivenName()),
                 toCleanString(cmmpdiUser.getFirstName()));
 
-        addDiffIfChanged(mods, Constants.LdapField.TELEPHONE_NUMBER,
+        addTelephoneDiffIfChanged(mods, Constants.LdapField.TELEPHONE_NUMBER,
                 toCleanString(exchangeUser.getTelephoneNumber()),
-                toCleanString(cmmpdiUser.getTelephoneNumber()));
+                toCleanString(cmmpdiUser.getTelephoneNumber()),
+                cmmpdiUser.getEmail());
 
         addDiffIfChanged(mods, Constants.LdapField.PHYSICAL_DELIVERY_OFFICE_NAME,
                 toCleanString(exchangeUser.getPhysicalDeliveryOfficeName()),
@@ -548,13 +560,15 @@ public class CMMPDILdapUserService {
                 toCleanString(exchangeUser.getPostOfficeBox()),
                 toCleanString(cmmpdiUser.getPostOfficeBox()));
 
-        addDiffIfChanged(mods, Constants.LdapField.HOME_PHONE,
+        addTelephoneDiffIfChanged(mods, Constants.LdapField.HOME_PHONE,
                 toCleanString(exchangeUser.getHomePhone()),
-                toCleanString(cmmpdiUser.getHomePhone()));
+                toCleanString(cmmpdiUser.getHomePhone()),
+                cmmpdiUser.getEmail());
 
-        addDiffIfChanged(mods, Constants.LdapField.PAGER,
+        addTelephoneDiffIfChanged(mods, Constants.LdapField.PAGER,
                 toCleanString(exchangeUser.getPager()),
-                toCleanString(cmmpdiUser.getPager()));
+                toCleanString(cmmpdiUser.getPager()),
+                cmmpdiUser.getEmail());
 
         addDiffIfChanged(mods, Constants.LdapField.WWW_HOME_PAGE,
                 toCleanString(exchangeUser.getwWWHomePage()),
@@ -737,14 +751,14 @@ public class CMMPDILdapUserService {
         setAttributeIfNotBlank(context, Constants.LdapField.GIVEN_NAME, user.getFirstName());
         setAttributeIfNotBlank(context, Constants.LdapField.DISPLAY_NAME, user.getDisplayName());
         setAttributeIfNotBlank(context, Constants.LdapField.MAIL, user.getEmail());
-        setAttributeIfNotBlank(context, Constants.LdapField.TELEPHONE_NUMBER, user.getTelephoneNumber());
+        setTelephoneAttributeIfValid(context, Constants.LdapField.TELEPHONE_NUMBER, user.getTelephoneNumber(), user.getEmail());
         setAttributeIfNotBlank(context, Constants.LdapField.TITLE, user.getTitle());
         setAttributeIfNotBlank(context, Constants.LdapField.PHYSICAL_DELIVERY_OFFICE_NAME, user.getPhysicalDeliveryOfficeName());
         setAttributeIfNotBlank(context, Constants.LdapField.DESCRIPTION, user.getDescription());
         setAttributeIfNotBlank(context, Constants.LdapField.DEPARTMENT, user.getDepartment());
         setAttributeIfNotBlank(context, Constants.LdapField.POST_OFFICE_BOX, user.getPostOfficeBox());
-        setAttributeIfNotBlank(context, Constants.LdapField.HOME_PHONE, user.getHomePhone());
-        setAttributeIfNotBlank(context, Constants.LdapField.PAGER, user.getPager());
+        setTelephoneAttributeIfValid(context, Constants.LdapField.HOME_PHONE, user.getHomePhone(), user.getEmail());
+        setTelephoneAttributeIfValid(context, Constants.LdapField.PAGER, user.getPager(), user.getEmail());
         setAttributeIfNotBlank(context, Constants.LdapField.WWW_HOME_PAGE, user.getwWWHomePage());
         setAttributeIfNotBlank(context, Constants.LdapField.COUNTRY_CODE, user.getCountryCode());
         setAttributeIfNotBlank(context, Constants.LdapField.EXTENSION_ATTRIBUTE_1, user.getExtensionAttribute1());
@@ -769,6 +783,48 @@ public class CMMPDILdapUserService {
         setCertAttributeIfPresent(context, Constants.LdapField.G_CERT, user.getgCert());
 
         return context;
+    }
+
+    /**
+     * Returns {@code true} if {@code value} satisfies ApacheDS's Telephone Number syntax
+     * (at least one digit, optional leading '+', digits/spaces/hyphens/parentheses/commas/slashes only;
+     * rejects alphabetic letters such as {@code (DAA)221} that cause {@code ERR_13246_INVALID_VALUE_PER_SYNTAX}).
+     */
+    public static boolean isValidApacheDsTelephoneNumber(String value) {
+        if (StringUtils.isBlank(value)) {
+            return false;
+        }
+        String trimmed = value.trim();
+        return APACHEDS_TELEPHONE_PATTERN.matcher(trimmed).matches()
+                && trimmed.chars().anyMatch(Character::isDigit);
+    }
+
+    private void setTelephoneAttributeIfValid(
+            DirContextAdapter context, String attrName, String value, String userIdentifier) {
+        if (StringUtils.isBlank(value)) {
+            return;
+        }
+        String trimmed = value.trim();
+        if (!isValidApacheDsTelephoneNumber(trimmed)) {
+            logger.warn("Skipping attribute '{}' for user '{}': value '{}' violates ApacheDS Telephone Number syntax",
+                    LogUtils.sanitize(attrName), LogUtils.sanitize(userIdentifier), LogUtils.sanitize(trimmed));
+            return;
+        }
+        context.setAttributeValue(attrName, trimmed);
+    }
+
+    private void addTelephoneDiffIfChanged(
+            List<ModificationItem> mods,
+            String attrName,
+            String sourceVal,
+            String targetVal,
+            String userIdentifier) {
+        if (StringUtils.isNotBlank(sourceVal) && !isValidApacheDsTelephoneNumber(sourceVal)) {
+            logger.warn("Skipping attribute '{}' update for user '{}': value '{}' violates ApacheDS Telephone Number syntax",
+                    LogUtils.sanitize(attrName), LogUtils.sanitize(userIdentifier), LogUtils.sanitize(sourceVal));
+            return;
+        }
+        addDiffIfChanged(mods, attrName, sourceVal, targetVal);
     }
 
     public static String toBase64Cert(byte[] derBytes) {
