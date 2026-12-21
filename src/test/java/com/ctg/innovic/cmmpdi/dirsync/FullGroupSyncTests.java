@@ -253,4 +253,23 @@ class FullGroupSyncTests {
         assertEquals(javax.naming.directory.DirContext.REPLACE_ATTRIBUTE, capturedMods.get(3)[0].getModificationOp());
         assertEquals("whenChanged", capturedMods.get(3)[0].getAttribute().getID());
     }
+
+    @Test
+    void toFullMemberDnAppendsTargetBaseSuffixWithoutDuplicating() {
+        CMMPDILdapGroupService service = new CMMPDILdapGroupService(
+                false, cmmpdiLdapCacheService, exchangeCacheService, ldapTemplate, cmmpdiLdapQueryService,
+                "dc=cmmpdi,dc=hksarg");
+
+        // Relative DN from Spring LDAP ODM gets base suffix appended
+        assertEquals(
+                "CN=tptngan,OU=User,OU=ITB-DPO,OU=BDO,OU=CMMPDI-BDOs,dc=cmmpdi,dc=hksarg",
+                service.toFullMemberDn("CN=tptngan,OU=User,OU=ITB-DPO,OU=BDO,OU=CMMPDI-BDOs")
+        );
+
+        // Already-qualified full DN is preserved without double-appending
+        assertEquals(
+                "CN=tptngan,OU=User,OU=ITB-DPO,OU=BDO,OU=CMMPDI-BDOs,DC=cmmpdi,DC=hksarg",
+                service.toFullMemberDn("CN=tptngan,OU=User,OU=ITB-DPO,OU=BDO,OU=CMMPDI-BDOs,DC=cmmpdi,DC=hksarg")
+        );
+    }
 }

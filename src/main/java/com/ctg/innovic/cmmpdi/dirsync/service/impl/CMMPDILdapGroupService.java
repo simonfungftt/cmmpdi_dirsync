@@ -12,6 +12,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.ldap.AttributeInUseException;
@@ -19,9 +20,12 @@ import org.springframework.ldap.NameAlreadyBoundException;
 import org.springframework.ldap.NameNotFoundException;
 import org.springframework.ldap.UncategorizedLdapException;
 import org.springframework.ldap.core.ContextMapper;
+import org.springframework.ldap.core.ContextSource;
 import org.springframework.ldap.core.DirContextAdapter;
 import org.springframework.ldap.core.DirContextOperations;
 import org.springframework.ldap.core.LdapTemplate;
+import org.springframework.ldap.core.support.BaseLdapPathContextSource;
+import org.springframework.ldap.pool2.factory.PooledContextSource;
 import org.springframework.ldap.query.LdapQuery;
 import org.springframework.ldap.query.LdapQueryBuilder;
 import org.springframework.ldap.support.LdapNameBuilder;
@@ -75,19 +79,32 @@ public class CMMPDILdapGroupService {
     private final CMMPCacheService exchangeCacheService;
     private final LdapTemplate ldapTemplate;
     private final CMMPDILdapQueryService cmmpdiLdapQueryService;
+    private final String cmmpdiBaseDn;
     private long groupCreateMemberDelayMs = DEFAULT_GROUP_CREATE_MEMBER_DELAY_MS;
 
+    public CMMPDILdapGroupService(
+            boolean executionDryrun,
+            CMMPDILdapCacheService cmmpdiLdapCacheService,
+            CMMPCacheService exchangeCacheService,
+            LdapTemplate ldapTemplate,
+            CMMPDILdapQueryService cmmpdiLdapQueryService) {
+        this(executionDryrun, cmmpdiLdapCacheService, exchangeCacheService, ldapTemplate, cmmpdiLdapQueryService, "");
+    }
+
+    @Autowired
     public CMMPDILdapGroupService(
             @Value("${execution.dryrun:false}") boolean executionDryrun,
             CMMPDILdapCacheService cmmpdiLdapCacheService,
             CMMPCacheService exchangeCacheService,
             @Qualifier("cmmpdiLdapTemplate") LdapTemplate ldapTemplate,
-            CMMPDILdapQueryService cmmpdiLdapQueryService) {
+            CMMPDILdapQueryService cmmpdiLdapQueryService,
+            @Value("${cmmpdi.bdo.baseOU:}") String cmmpdiBaseDn) {
         this.executionDryrun = executionDryrun;
         this.cmmpdiLdapCacheService = cmmpdiLdapCacheService;
         this.exchangeCacheService = exchangeCacheService;
         this.ldapTemplate = ldapTemplate;
         this.cmmpdiLdapQueryService = cmmpdiLdapQueryService;
+        this.cmmpdiBaseDn = StringUtils.trimToEmpty(cmmpdiBaseDn);
     }
 
     // -------------------------------------------------------------------------
@@ -370,14 +387,22 @@ public class CMMPDILdapGroupService {
             return false;
         }
 
-        cmmpdiLdapCacheService.addGroupCache(smtp);
-
-        // 3. Sleep 3 seconds after group creation, then add members one at a time
+        // 3. Sleep 3 seconds after group creation so ApacheDS finishes indexing the entry,
+        //    then add members one at a time and refresh the BDO group cache.
+        boolean membersOk = true;
         if (!translatedMembers.isEmpty()) {
             sleepAfterGroupCreate(targetDn);
-            return addMembersOneByOne(targetDn, translatedMembers);
+            membersOk = addMembersOneByOne(targetDn, translatedMembers);
         }
-        return true;
+
+        cmmpdiLdapCacheService.addGroupCache(smtp);
+        if (cmmpdiLdapCacheService.getCMMPDIGroupDnBySMTP(smtp) == null) {
+            CMMPDILdapGroup fallbackGroup = new CMMPDILdapGroup();
+            fallbackGroup.setDn(LdapUtils.newLdapName(targetDn));
+            fallbackGroup.setEmail(smtp);
+            cmmpdiLdapCacheService.addGroupCache(fallbackGroup);
+        }
+        return membersOk;
     }
 
     private DirContextAdapter buildBdoGroupContext(
@@ -673,8 +698,8 @@ public class CMMPDILdapGroupService {
         if (bdoMembers != null) {
             for (Name member : bdoMembers) {
                 if (member != null && StringUtils.isNotBlank(member.toString())) {
-                    String trimmed = member.toString().trim();
-                    targetMembersByKey.putIfAbsent(canonicalDnKey(trimmed), trimmed);
+                    String qualified = toFullMemberDn(member.toString().trim());
+                    targetMembersByKey.putIfAbsent(canonicalDnKey(qualified), qualified);
                 }
             }
         }
@@ -895,7 +920,7 @@ public class CMMPDILdapGroupService {
         Set<String> uniqueMembers = new LinkedHashSet<>();
         for (String memberDn : memberDns) {
             if (StringUtils.isNotBlank(memberDn)) {
-                uniqueMembers.add(memberDn.trim());
+                uniqueMembers.add(toFullMemberDn(memberDn.trim()));
             }
         }
         if (uniqueMembers.isEmpty()) {
@@ -945,9 +970,51 @@ public class CMMPDILdapGroupService {
         Set<Name> resolvedDns = resolveMemberRealDns(exchangeGroup);
         List<String> memberStrings = new ArrayList<>(resolvedDns.size());
         for (Name dn : resolvedDns) {
-            memberStrings.add(dn.toString());
+            memberStrings.add(toFullMemberDn(dn.toString()));
         }
         return memberStrings;
+    }
+
+    /**
+     * Ensures a CMMP-DI member DN includes the target directory partition suffix
+     * (e.g. {@code dc=cmmpdi,dc=hksarg}). Spring LDAP ODM stores {@code @Id} DNs relative to the
+     * context base, whereas ApacheDS ({@code DkPartition}) requires full DNs in {@code member}
+     * attributes or fails with {@code ERR_268 Cannot find a partition}.
+     */
+    public String toFullMemberDn(String memberDn) {
+        if (StringUtils.isBlank(memberDn)) {
+            return memberDn;
+        }
+        String trimmed = memberDn.trim();
+        LdapName base = resolveTargetBaseDn();
+        if (base == null || base.isEmpty()) {
+            return trimmed;
+        }
+        try {
+            LdapName parsed = LdapUtils.newLdapName(trimmed);
+            if (parsed.startsWith(base)) {
+                return trimmed;
+            }
+            return LdapUtils.prepend(parsed, base).toString();
+        } catch (Exception e) {
+            logger.debug("Could not parse member DN '{}' for base suffix qualification: {}",
+                    LogUtils.sanitize(trimmed), e.getMessage());
+            return trimmed;
+        }
+    }
+
+    private LdapName resolveTargetBaseDn() {
+        if (StringUtils.isNotBlank(cmmpdiBaseDn)) {
+            return LdapUtils.newLdapName(cmmpdiBaseDn);
+        }
+        ContextSource cs = ldapTemplate.getContextSource();
+        if (cs instanceof PooledContextSource pooled) {
+            cs = pooled.getContextSource();
+        }
+        if (cs instanceof BaseLdapPathContextSource baseCs) {
+            return baseCs.getBaseLdapName();
+        }
+        return null;
     }
 
     private Set<Name> resolveMemberRealDns(@NotNull CMMPExchangeLdapGroup exchangeGroup)
