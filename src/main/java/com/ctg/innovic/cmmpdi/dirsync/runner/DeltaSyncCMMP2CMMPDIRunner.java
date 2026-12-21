@@ -190,6 +190,8 @@ public class DeltaSyncCMMP2CMMPDIRunner implements ApplicationRunner {
 
                     // Pass 1: Create any newly added delta groups first and register them in cache
                     if (!existsInCache) {
+                        logger.debug("Delta Group Pass 1: creating new group smtp='{}' (whenChanged={})",
+                                LogUtils.sanitize(smtp), whenChanged);
                         try {
                             if (cmmpdiLdapGroupService.createOrUpdateCMMPDIGroup(_exGroup)) {
                                 groupsCreated++;
@@ -204,14 +206,21 @@ public class DeltaSyncCMMP2CMMPDIRunner implements ApplicationRunner {
                             logger.error("Delta group create failed for '{}' (DN='{}'): {}",
                                     LogUtils.sanitize(_exGroup.getMail()), LogUtils.sanitize(_exGroup.getDn()), e.getMessage(), e);
                         }
+                    } else {
+                        logger.debug("Delta Group Pass 1: group smtp='{}' already exists in target; deferring update to Pass 2",
+                                LogUtils.sanitize(smtp));
                     }
                 }
             }
 
             // Pass 2: Update attributes & memberships for all modified groups (including nested groups)
+            logger.debug("Delta Group Pass 2: processing {} modified group(s) ({} newly created in Pass 1)",
+                    modifiedGroupsForPass2.size(), newlyCreatedGroupSmtps.size());
             for ( CMMPExchangeLdapGroup _exGroup : modifiedGroupsForPass2 ) {
                 String smtp = StringUtils.trimToEmpty(_exGroup.getMail()).toLowerCase(Locale.ROOT);
                 boolean wasCreatedInPass1 = !smtp.isEmpty() && newlyCreatedGroupSmtps.contains(smtp);
+                logger.debug("Delta Group Pass 2: syncing group smtp='{}' (createdInPass1={})",
+                        LogUtils.sanitize(smtp), wasCreatedInPass1);
                 try {
                     if (cmmpdiLdapGroupService.createOrUpdateCMMPDIGroup(_exGroup)) {
                         if (!wasCreatedInPass1) {

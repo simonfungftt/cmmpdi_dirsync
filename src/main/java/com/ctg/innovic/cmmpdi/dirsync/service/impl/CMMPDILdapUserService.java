@@ -836,24 +836,31 @@ public class CMMPDILdapUserService {
 
     private boolean bindAndCacheUser(DirContextAdapter context, String email, boolean skipIfExists)
             throws NamingException {
-        logger.debug("Binding LDAP user DN='{}', dryRun={}",
-                LogUtils.sanitize(context.getDn()), executionDryrun);
+        logger.debug("Binding LDAP user DN='{}', smtp='{}', skipIfExists={}, dryRun={}",
+                LogUtils.sanitize(context.getDn()), LogUtils.sanitize(email), skipIfExists, executionDryrun);
         if (executionDryrun) {
             return true;
         }
 
         String normalizedEmail = normalizeEmail(email);
+        long startMs = System.currentTimeMillis();
 
         try {
             ldapTemplate.bind(context);
+            logger.debug("Successfully bound LDAP user DN='{}' in {} ms",
+                    LogUtils.sanitize(context.getDn()), System.currentTimeMillis() - startMs);
             if (!normalizedEmail.isEmpty()) {
                 cmmpdiLdapCacheService.addUserCache(normalizedEmail);
             }
             return true;
         } catch (NameAlreadyBoundException e) {
+            logger.debug("Bind collision (NameAlreadyBoundException) for user DN='{}' after {} ms; delegating to handleExistingEntryOnBind",
+                    LogUtils.sanitize(context.getDn()), System.currentTimeMillis() - startMs);
             return handleExistingEntryOnBind(context, normalizedEmail, skipIfExists);
         } catch (UncategorizedLdapException e) {
             if (isAlreadyExistsError(e)) {
+                logger.debug("Bind collision (already exists) for user DN='{}' after {} ms; delegating to handleExistingEntryOnBind",
+                        LogUtils.sanitize(context.getDn()), System.currentTimeMillis() - startMs);
                 return handleExistingEntryOnBind(context, normalizedEmail, skipIfExists);
             }
             logger.error("Failed to bind user {} (UncategorizedLdapException): {}",

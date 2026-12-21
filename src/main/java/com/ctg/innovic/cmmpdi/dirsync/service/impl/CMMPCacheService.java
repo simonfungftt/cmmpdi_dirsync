@@ -131,9 +131,18 @@ public class CMMPCacheService {
 
         String cached = this.cmmpDN2SmtpMap.get(key);
         if (cached != null) {
+            logger.debug("Source DN->SMTP cache HIT: dn='{}' -> smtp='{}' (preloaded={})",
+                    LogUtils.sanitize(trimmed), LogUtils.sanitize(cached), dn2SmtpPreloaded);
             return cached;
         }
-        if (dn2SmtpPreloaded || negativeDnCache.contains(key)) {
+        if (dn2SmtpPreloaded) {
+            logger.debug("Source DN->SMTP cache MISS (preloaded mode, no LDAP fallback): dn='{}'",
+                    LogUtils.sanitize(trimmed));
+            return null;
+        }
+        if (negativeDnCache.contains(key)) {
+            logger.debug("Source DN->SMTP negative-cache HIT (skipping repeat LDAP query): dn='{}'",
+                    LogUtils.sanitize(trimmed));
             return null;
         }
 
@@ -141,14 +150,14 @@ public class CMMPCacheService {
         if (smtp != null) {
             String lowerSmtp = smtp.toLowerCase(Locale.ROOT);
             this.cmmpDN2SmtpMap.put(key, lowerSmtp);
-            logger.debug("Ad-hoc source LDAP lookup resolved DN='{}' -> smtp='{}' (memoized)",
-                    LogUtils.sanitize(trimmed), LogUtils.sanitize(lowerSmtp));
+            logger.debug("Ad-hoc source LDAP lookup resolved DN='{}' -> smtp='{}' (memoized, cacheSize={})",
+                    LogUtils.sanitize(trimmed), LogUtils.sanitize(lowerSmtp), cmmpDN2SmtpMap.size());
             return lowerSmtp;
         }
 
         negativeDnCache.add(key);
-        logger.debug("Ad-hoc source LDAP lookup found no mail for DN='{}' (negative-cached)",
-                LogUtils.sanitize(trimmed));
+        logger.debug("Ad-hoc source LDAP lookup found no mail for DN='{}' (negative-cached, negCacheSize={})",
+                LogUtils.sanitize(trimmed), negativeDnCache.size());
         return null;
     }
 

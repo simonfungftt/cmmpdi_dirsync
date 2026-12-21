@@ -273,16 +273,22 @@ public class CMMPLdapQueryService implements CMMPLdapService {
             return null;
         }
 
+        long startMs = System.currentTimeMillis();
         try {
+            logger.debug("Ad-hoc source LDAP lookup: fullDn='{}' -> relativeDn='{}' (returningAttributes=[mail])",
+                    LogUtils.sanitize(fullOrRelativeDn), LogUtils.sanitize(relativeDn));
             String mail = ldapTemplate.lookup(
                     relativeDn,
                     new String[]{Constants.LdapField.MAIL},
                     (ContextMapper<String>) ctx -> ((DirContextOperations) ctx).getStringAttribute(Constants.LdapField.MAIL)
             );
-            return StringUtils.trimToNull(mail);
+            String trimmed = StringUtils.trimToNull(mail);
+            logger.debug("Ad-hoc source LDAP lookup result for relativeDn='{}': mail='{}' ({} ms)",
+                    LogUtils.sanitize(relativeDn), LogUtils.sanitize(trimmed), System.currentTimeMillis() - startMs);
+            return trimmed;
         } catch (NameNotFoundException e) {
-            logger.debug("Ad-hoc source LDAP lookup found no entry at relative DN '{}'",
-                    LogUtils.sanitize(relativeDn));
+            logger.debug("Ad-hoc source LDAP lookup found no entry at relative DN '{}' ({} ms)",
+                    LogUtils.sanitize(relativeDn), System.currentTimeMillis() - startMs);
             return null;
         } catch (Exception e) {
             logger.warn("Ad-hoc source LDAP lookup failed for DN '{}': {}",

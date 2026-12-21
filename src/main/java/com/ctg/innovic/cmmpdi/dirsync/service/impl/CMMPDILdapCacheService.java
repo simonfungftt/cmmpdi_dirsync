@@ -203,23 +203,32 @@ public class CMMPDILdapCacheService {
         }
         CMMPDILdapUser cached = cmmpdiUserSMTP2DnMap.get(key);
         if (cached != null) {
+            logger.debug("Target BDO user cache HIT: smtp='{}' -> dn='{}' (preloaded={})",
+                    LogUtils.sanitize(key), LogUtils.sanitize(cached.getDn()), bdoPreloaded);
             return cached;
         }
-        if (bdoPreloaded || negativeBdoUserSmtpCache.contains(key)) {
+        if (bdoPreloaded) {
+            logger.debug("Target BDO user cache MISS (preloaded mode): smtp='{}'", LogUtils.sanitize(key));
+            return null;
+        }
+        if (negativeBdoUserSmtpCache.contains(key)) {
+            logger.debug("Target BDO user negative-cache HIT (skipping repeat LDAP query): smtp='{}'",
+                    LogUtils.sanitize(key));
             return null;
         }
 
         // Ad-hoc on-demand lookup fallback (delta mode)
+        long startMs = System.currentTimeMillis();
         CMMPDILdapUser found = ldapQueryService.findOneCMMPDIUserByEmail(key);
         if (found != null) {
             cmmpdiUserSMTP2DnMap.put(key, found);
-            logger.debug("Ad-hoc CMMP-DI user lookup resolved smtp='{}' -> dn='{}' (memoized)",
-                    LogUtils.sanitize(key), LogUtils.sanitize(found.getDn()));
+            logger.debug("Ad-hoc CMMP-DI user lookup resolved smtp='{}' -> dn='{}' in {} ms (memoized)",
+                    LogUtils.sanitize(key), LogUtils.sanitize(found.getDn()), System.currentTimeMillis() - startMs);
             return found;
         }
         negativeBdoUserSmtpCache.add(key);
-        logger.debug("Ad-hoc CMMP-DI user lookup found no match for smtp='{}' (negative-cached)",
-                LogUtils.sanitize(key));
+        logger.debug("Ad-hoc CMMP-DI user lookup found no match for smtp='{}' in {} ms (negative-cached)",
+                LogUtils.sanitize(key), System.currentTimeMillis() - startMs);
         return null;
     }
 
@@ -230,23 +239,32 @@ public class CMMPDILdapCacheService {
         }
         CMMPDILdapGroup cached = cmmpdiGroupSMTP2DnMap.get(key);
         if (cached != null) {
+            logger.debug("Target BDO group cache HIT: smtp='{}' -> dn='{}' (preloaded={})",
+                    LogUtils.sanitize(key), LogUtils.sanitize(cached.getDn()), bdoPreloaded);
             return cached;
         }
-        if (bdoPreloaded || negativeBdoGroupSmtpCache.contains(key)) {
+        if (bdoPreloaded) {
+            logger.debug("Target BDO group cache MISS (preloaded mode): smtp='{}'", LogUtils.sanitize(key));
+            return null;
+        }
+        if (negativeBdoGroupSmtpCache.contains(key)) {
+            logger.debug("Target BDO group negative-cache HIT (skipping repeat LDAP query): smtp='{}'",
+                    LogUtils.sanitize(key));
             return null;
         }
 
         // Ad-hoc on-demand lookup fallback (delta mode)
+        long startMs = System.currentTimeMillis();
         CMMPDILdapGroup found = ldapQueryService.findOneCMMPDIGroupByEmail(key);
         if (found != null) {
             cmmpdiGroupSMTP2DnMap.put(key, found);
-            logger.debug("Ad-hoc CMMP-DI group lookup resolved smtp='{}' -> dn='{}' (memoized)",
-                    LogUtils.sanitize(key), LogUtils.sanitize(found.getDn()));
+            logger.debug("Ad-hoc CMMP-DI group lookup resolved smtp='{}' -> dn='{}' in {} ms (memoized)",
+                    LogUtils.sanitize(key), LogUtils.sanitize(found.getDn()), System.currentTimeMillis() - startMs);
             return found;
         }
         negativeBdoGroupSmtpCache.add(key);
-        logger.debug("Ad-hoc CMMP-DI group lookup found no match for smtp='{}' (negative-cached)",
-                LogUtils.sanitize(key));
+        logger.debug("Ad-hoc CMMP-DI group lookup found no match for smtp='{}' in {} ms (negative-cached)",
+                LogUtils.sanitize(key), System.currentTimeMillis() - startMs);
         return null;
     }
 

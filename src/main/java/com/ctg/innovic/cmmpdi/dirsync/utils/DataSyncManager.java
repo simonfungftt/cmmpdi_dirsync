@@ -25,7 +25,7 @@ public class DataSyncManager {
 
     private static final Logger logger = LogManager.getLogger(DataSyncManager.class);
 
-    private static final Instant DEFAULT_INITIAL_START = Instant.parse("2026-01-01T00:00:00Z");
+    private static final Instant DEFAULT_INITIAL_START = Instant.parse("2020-01-01T00:00:00Z");
     private static final String LOG_INSTANT_FORMAT = "yyyy-MM-dd'T'HH:mm:ss";
 
     private final Path stateFile;

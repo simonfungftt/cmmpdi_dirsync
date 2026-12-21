@@ -330,8 +330,12 @@ public class CMMPDILdapGroupService {
         Name targetDn = builder.add("cn", cn).build();
 
         // 1. Check LDAP directly (target DN first, then cross-OU fallback by mail/cn)
+        logger.debug("createCMMPDIGroup: resolved targetDn='{}' (smtp='{}', cn='{}', sourceOus={})",
+                LogUtils.sanitize(targetDn), LogUtils.sanitize(smtp), LogUtils.sanitize(cn), Arrays.toString(ous));
         DirContextOperations existing = findExistingGroupContext(targetDn, smtp, cn);
         if (existing != null) {
+            logger.debug("createCMMPDIGroup: found existing LDAP group at DN='{}' (targetDn='{}'); switching to updateExistingGroupContext",
+                    LogUtils.sanitize(existing.getDn()), LogUtils.sanitize(targetDn));
             return updateExistingGroupContext(exchangeGroup, existing);
         }
 
@@ -347,20 +351,29 @@ public class CMMPDILdapGroupService {
             return true;
         }
 
+        long bindStartMs = System.currentTimeMillis();
         boolean bound = false;
         try {
             ldapTemplate.bind(context);
             bound = true;
+            logger.debug("Successfully bound new BDO Group DN='{}' in {} ms",
+                    LogUtils.sanitize(targetDn), System.currentTimeMillis() - bindStartMs);
         } catch (NameNotFoundException missingParent) {
             logger.warn("Parent OU missing for '{}'; creating OU hierarchy and retrying bind.", LogUtils.sanitize(targetDn));
             try {
                 createParentOuHierarchyIfNotExists(targetDn);
                 ldapTemplate.bind(context);
                 bound = true;
+                logger.debug("Successfully bound new BDO Group DN='{}' after OU creation in {} ms",
+                        LogUtils.sanitize(targetDn), System.currentTimeMillis() - bindStartMs);
             } catch (NameAlreadyBoundException e) {
+                logger.debug("Bind collision (NameAlreadyBoundException) after OU creation for '{}'; retrying update",
+                        LogUtils.sanitize(targetDn));
                 return retryUpdateAfterCollision(exchangeGroup, targetDn, smtp, cn);
             } catch (UncategorizedLdapException e) {
                 if (isAlreadyExistsError(e)) {
+                    logger.debug("Bind collision (already exists) after OU creation for '{}'; retrying update",
+                            LogUtils.sanitize(targetDn));
                     return retryUpdateAfterCollision(exchangeGroup, targetDn, smtp, cn);
                 }
                 logger.error("Failed to bind group '{}' after OU creation: {}", LogUtils.sanitize(targetDn), e.getMessage(), e);
@@ -371,9 +384,13 @@ public class CMMPDILdapGroupService {
             }
         } catch (NameAlreadyBoundException e) {
             // Race condition or server-side uniqueness collision
+            logger.debug("Bind collision (NameAlreadyBoundException) for '{}'; retrying update",
+                    LogUtils.sanitize(targetDn));
             return retryUpdateAfterCollision(exchangeGroup, targetDn, smtp, cn);
         } catch (UncategorizedLdapException e) {
             if (isAlreadyExistsError(e)) {
+                logger.debug("Bind collision (already exists) for '{}'; retrying update",
+                        LogUtils.sanitize(targetDn));
                 return retryUpdateAfterCollision(exchangeGroup, targetDn, smtp, cn);
             }
             logger.error("Failed to bind group '{}' (UncategorizedLdapException): {}", LogUtils.sanitize(targetDn), e.getMessage(), e);
@@ -393,15 +410,22 @@ public class CMMPDILdapGroupService {
         if (!translatedMembers.isEmpty()) {
             sleepAfterGroupCreate(targetDn);
             membersOk = addMembersOneByOne(targetDn, translatedMembers);
+        } else {
+            logger.debug("Group '{}' has 0 translated members; skipping post-create sleep and member add",
+                    LogUtils.sanitize(targetDn));
         }
 
         cmmpdiLdapCacheService.addGroupCache(smtp);
         if (cmmpdiLdapCacheService.getCMMPDIGroupDnBySMTP(smtp) == null) {
+            logger.debug("Post-create LDAP lookup for group smtp='{}' returned 0 records; registering fallback cache entry DN='{}'",
+                    LogUtils.sanitize(smtp), LogUtils.sanitize(targetDn));
             CMMPDILdapGroup fallbackGroup = new CMMPDILdapGroup();
             fallbackGroup.setDn(LdapUtils.newLdapName(targetDn));
             fallbackGroup.setEmail(smtp);
             cmmpdiLdapCacheService.addGroupCache(fallbackGroup);
         }
+        logger.debug("Completed createCMMPDIGroup for smtp='{}', targetDn='{}', membersOk={}, totalElapsedMs={}",
+                LogUtils.sanitize(smtp), LogUtils.sanitize(targetDn), membersOk, System.currentTimeMillis() - bindStartMs);
         return membersOk;
     }
 
@@ -895,12 +919,14 @@ public class CMMPDILdapGroupService {
             return true;
         }
         try {
+            long startMs = System.currentTimeMillis();
             ModificationItem clearMembersMod = new ModificationItem(
                     DirContext.REPLACE_ATTRIBUTE,
                     new BasicAttribute(Constants.LdapField.MEMBER)
             );
             ldapTemplate.modifyAttributes(groupDn, new ModificationItem[]{clearMembersMod});
-            logger.debug("Removed all members from group '{}'", LogUtils.sanitize(groupDn));
+            logger.debug("Removed all members from group '{}' in {} ms",
+                    LogUtils.sanitize(groupDn), System.currentTimeMillis() - startMs);
             return true;
         } catch (Exception e) {
             logger.error("Failed to remove all members from group '{}': {}",
@@ -914,6 +940,7 @@ public class CMMPDILdapGroupService {
      */
     private boolean addMembersOneByOne(Name groupDn, Collection<String> memberDns) {
         if (memberDns == null || memberDns.isEmpty()) {
+            logger.debug("addMembersOneByOne: no members to add for group '{}'", LogUtils.sanitize(groupDn));
             return true;
         }
 
@@ -933,9 +960,14 @@ public class CMMPDILdapGroupService {
             return true;
         }
 
+        long batchStartMs = System.currentTimeMillis();
         boolean allSucceeded = true;
         int addedCount = 0;
+        int index = 0;
+        int total = uniqueMembers.size();
         for (String memberDn : uniqueMembers) {
+            index++;
+            long memberStartMs = System.currentTimeMillis();
             try {
                 ModificationItem addMod = new ModificationItem(
                         DirContext.ADD_ATTRIBUTE,
@@ -943,19 +975,23 @@ public class CMMPDILdapGroupService {
                 );
                 ldapTemplate.modifyAttributes(groupDn, new ModificationItem[]{addMod});
                 addedCount++;
-                logger.debug("Added member '{}' to group '{}'", LogUtils.sanitize(memberDn), LogUtils.sanitize(groupDn));
+                logger.debug("Added member [{}/{}] '{}' to group '{}' in {} ms",
+                        index, total, LogUtils.sanitize(memberDn), LogUtils.sanitize(groupDn),
+                        System.currentTimeMillis() - memberStartMs);
             } catch (AttributeInUseException alreadyPresent) {
-                logger.debug("Member '{}' already present on group '{}'; continuing",
-                        LogUtils.sanitize(memberDn), LogUtils.sanitize(groupDn));
+                logger.debug("Member [{}/{}] '{}' already present on group '{}'; continuing",
+                        index, total, LogUtils.sanitize(memberDn), LogUtils.sanitize(groupDn));
             } catch (Exception e) {
-                logger.error("Failed to add member '{}' to group '{}': {}",
-                        LogUtils.sanitize(memberDn), LogUtils.sanitize(groupDn), e.getMessage(), e);
+                logger.error("Failed to add member [{}/{}] '{}' to group '{}': {}",
+                        index, total, LogUtils.sanitize(memberDn), LogUtils.sanitize(groupDn), e.getMessage(), e);
                 allSucceeded = false;
             }
         }
 
         logger.info("Finished adding members one by one to group '{}': {}/{} succeeded",
-                LogUtils.sanitize(groupDn), addedCount, uniqueMembers.size());
+                LogUtils.sanitize(groupDn), addedCount, total);
+        logger.debug("addMembersOneByOne completed for group '{}' (succeeded={}/{}, allSucceeded={}, elapsedMs={})",
+                LogUtils.sanitize(groupDn), addedCount, total, allSucceeded, System.currentTimeMillis() - batchStartMs);
         return allSucceeded;
     }
 
@@ -988,6 +1024,8 @@ public class CMMPDILdapGroupService {
         String trimmed = memberDn.trim();
         LdapName base = resolveTargetBaseDn();
         if (base == null || base.isEmpty()) {
+            logger.debug("toFullMemberDn: target base DN not configured/resolved; leaving member DN '{}' unchanged",
+                    LogUtils.sanitize(trimmed));
             return trimmed;
         }
         try {
@@ -995,7 +1033,10 @@ public class CMMPDILdapGroupService {
             if (parsed.startsWith(base)) {
                 return trimmed;
             }
-            return LdapUtils.prepend(parsed, base).toString();
+            String qualified = LdapUtils.prepend(parsed, base).toString();
+            logger.debug("toFullMemberDn: qualified '{}' -> '{}'",
+                    LogUtils.sanitize(trimmed), LogUtils.sanitize(qualified));
+            return qualified;
         } catch (Exception e) {
             logger.debug("Could not parse member DN '{}' for base suffix qualification: {}",
                     LogUtils.sanitize(trimmed), e.getMessage());
