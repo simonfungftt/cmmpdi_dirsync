@@ -406,4 +406,48 @@ class FullUserSyncTests {
         assertNull(userContext.getStringAttribute("homePhone"), "Invalid homePhone should be skipped");
         assertNull(userContext.getStringAttribute("pager"), "Invalid pager '(DAA)221' should be skipped");
     }
+
+    @Test
+    void cnCollisionRetriesBindWithFourDigitRandomSuffixWhenMailIsUnique() throws Exception {
+        CMMPDILdapUserService service = new CMMPDILdapUserService(
+                false, ldapTemplate, cmmpdiLdapCacheService, cmmpdiLdapQueryService);
+
+        CMMPExchangeLdapUser exchangeUser = new CMMPExchangeLdapUser();
+        exchangeUser.setMail("etkleung@digitalpolicy.gov.hk");
+        exchangeUser.setDisplayName("Eric TK LEUNG/DPO");
+        exchangeUser.setDnString("CN=Eric_TK_LEUNG_66133,OU=Users,OU=ITB-DPO,OU=CMMPBDOs");
+
+        when(cmmpdiLdapCacheService.getCMMPDIUserDnBySMTP("etkleung@digitalpolicy.gov.hk")).thenReturn(null);
+        when(cmmpdiLdapCacheService.getCMMPDIGroupDnBySMTP("etkleung@digitalpolicy.gov.hk")).thenReturn(null);
+        when(ldapTemplate.lookupContext(any(javax.naming.Name.class)))
+                .thenThrow(new org.springframework.ldap.NameNotFoundException("Not found"));
+        when(ldapTemplate.search(
+                any(org.springframework.ldap.query.LdapQuery.class),
+                any(org.springframework.ldap.core.ContextMapper.class)))
+                .thenReturn(List.of());
+
+        java.util.List<DirContextAdapter> boundUserContexts = new java.util.ArrayList<>();
+        doAnswer(inv -> {
+            DirContextAdapter ctx = inv.getArgument(0);
+            String dnStr = ctx.getDn().toString();
+            if (dnStr.startsWith("cn=etkleung,")) {
+                throw new org.springframework.ldap.NameAlreadyBoundException(
+                        new javax.naming.NameAlreadyBoundException("entry already exists"));
+            }
+            if (dnStr.startsWith("cn=etkleung_")) {
+                boundUserContexts.add(ctx);
+            }
+            return null;
+        }).when(ldapTemplate).bind(any(org.springframework.ldap.core.DirContextOperations.class));
+
+        assertTrue(service.createOrUpdateCMMPDIUser(exchangeUser));
+        assertEquals(1, boundUserContexts.size());
+
+        DirContextAdapter retried = boundUserContexts.get(0);
+        String newCn = retried.getStringAttribute("cn");
+        assertTrue(newCn.matches("^etkleung_\\d{4}$"), "Expected etkleung_XXXX but got: " + newCn);
+        assertTrue(retried.getDn().toString().startsWith("cn=" + newCn + ","));
+        assertEquals(retried.getDn().toString(), retried.getStringAttribute("distinguishedName"));
+        assertEquals("etkleung@digitalpolicy.gov.hk", retried.getStringAttribute("mail"));
+    }
 }

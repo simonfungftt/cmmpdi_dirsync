@@ -55,6 +55,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.stream.Collectors;
 
 @Service
@@ -461,28 +462,33 @@ public class CMMPDILdapGroupService {
 
     private DirContextOperations findExistingGroupContext(Name targetDn, String smtp, String cn) {
         try {
-            return ldapTemplate.lookupContext(targetDn);
-        } catch (NameNotFoundException notAtTargetDn) {
-            // Fallback search across OUs in case the server enforces global uniqueness on mail or cn
-            LdapQuery query = LdapQueryBuilder.query()
-                    .base(Constants.LdapOu.BDO)
-                    .where(Constants.LdapField.OBJECT_CLASS).is("group")
-                    .and(LdapQueryBuilder.query()
-                            .where(Constants.LdapField.MAIL).is(smtp)
-                            .or(Constants.LdapField.CN).is(cn));
-
-            List<DirContextOperations> matches = ldapTemplate.search(
-                    query,
-                    (ContextMapper<DirContextOperations>) ctx -> (DirContextOperations) ctx
-            );
-            if (matches.isEmpty()) {
-                return null;
+            DirContextOperations atTargetDn = ldapTemplate.lookupContext(targetDn);
+            String existingMail = normalizeEmail(atTargetDn.getStringAttribute(Constants.LdapField.MAIL));
+            if (smtp.equals(existingMail)) {
+                return atTargetDn;
             }
-            Name existingDn = matches.get(0).getDn();
-            logger.warn("Group (mail='{}', cn='{}') already exists at '{}' instead of '{}'; updating existing entry.",
-                    smtp, cn, existingDn, targetDn);
-            return ldapTemplate.lookupContext(existingDn);
+            logger.debug("findExistingGroupContext: entry at '{}' has different mail='{}' (expected '{}'); treating as CN collision",
+                    LogUtils.sanitize(targetDn), LogUtils.sanitize(existingMail), LogUtils.sanitize(smtp));
+        } catch (NameNotFoundException notAtTargetDn) {
+            // Fall through to search by mail across BDO OUs
         }
+
+        LdapQuery query = LdapQueryBuilder.query()
+                .base(Constants.LdapOu.BDO)
+                .where(Constants.LdapField.OBJECT_CLASS).is("group")
+                .and(Constants.LdapField.MAIL).is(smtp);
+
+        List<DirContextOperations> matches = ldapTemplate.search(
+                query,
+                (ContextMapper<DirContextOperations>) ctx -> (DirContextOperations) ctx
+        );
+        if (matches.isEmpty()) {
+            return null;
+        }
+        Name existingDn = matches.get(0).getDn();
+        logger.warn("Group (mail='{}') already exists at '{}' instead of '{}'; updating existing entry.",
+                LogUtils.sanitize(smtp), LogUtils.sanitize(existingDn), LogUtils.sanitize(targetDn));
+        return ldapTemplate.lookupContext(existingDn);
     }
 
     private boolean retryUpdateAfterCollision(
@@ -492,11 +498,63 @@ public class CMMPDILdapGroupService {
             String cn) throws DirSyncApplicationException {
 
         DirContextOperations existing = findExistingGroupContext(targetDn, smtp, cn);
-        if (existing == null) {
-            logger.error("Server reported group '{}' already exists, but lookup returned no match.", targetDn);
-            return false;
+        if (existing != null) {
+            return updateExistingGroupContext(exchangeGroup, existing);
         }
-        return updateExistingGroupContext(exchangeGroup, existing);
+
+        // No group with the same mail exists — CN collision with a different entry; retry with "_" + 4 random digits
+        LdapName origDn = LdapUtils.newLdapName(targetDn);
+        LdapName parentDn = origDn.size() > 1
+                ? new LdapName(origDn.getRdns().subList(0, origDn.size() - 1))
+                : LdapUtils.emptyLdapName();
+        List<String> translatedMembers = this.convertMembershipListFromCMMP(exchangeGroup);
+
+        final int maxSuffixAttempts = 3;
+        for (int attempt = 1; attempt <= maxSuffixAttempts; attempt++) {
+            String suffixedCn = cn + "_" + String.format("%04d", ThreadLocalRandom.current().nextInt(10000));
+            Name suffixedDn = LdapNameBuilder.newInstance(parentDn).add("cn", suffixedCn).build();
+            DirContextAdapter retryContext = buildBdoGroupContext(exchangeGroup, suffixedDn, smtp, suffixedCn);
+
+            logger.warn("CN collision for group mail='{}' at DN='{}'; retrying bind [{}/{}] with suffixed CN '{}' (new DN='{}')",
+                    LogUtils.sanitize(smtp), LogUtils.sanitize(targetDn), attempt, maxSuffixAttempts,
+                    LogUtils.sanitize(suffixedCn), LogUtils.sanitize(suffixedDn));
+            try {
+                ldapTemplate.bind(retryContext);
+                boolean membersOk = true;
+                if (!translatedMembers.isEmpty()) {
+                    sleepAfterGroupCreate(suffixedDn);
+                    membersOk = addMembersOneByOne(suffixedDn, translatedMembers);
+                }
+                cmmpdiLdapCacheService.addGroupCache(smtp);
+                if (cmmpdiLdapCacheService.getCMMPDIGroupDnBySMTP(smtp) == null) {
+                    CMMPDILdapGroup fallbackGroup = new CMMPDILdapGroup();
+                    fallbackGroup.setDn(LdapUtils.newLdapName(suffixedDn));
+                    fallbackGroup.setEmail(smtp);
+                    cmmpdiLdapCacheService.addGroupCache(fallbackGroup);
+                }
+                return membersOk;
+            } catch (NameAlreadyBoundException retryCollision) {
+                logger.debug("Suffixed group CN '{}' also collided (attempt {}/{})",
+                        LogUtils.sanitize(suffixedCn), attempt, maxSuffixAttempts);
+            } catch (UncategorizedLdapException retryUncat) {
+                if (isAlreadyExistsError(retryUncat)) {
+                    logger.debug("Suffixed group CN '{}' also collided (attempt {}/{})",
+                            LogUtils.sanitize(suffixedCn), attempt, maxSuffixAttempts);
+                } else {
+                    logger.error("Failed to bind group '{}' with suffixed CN '{}': {}",
+                            LogUtils.sanitize(smtp), LogUtils.sanitize(suffixedCn), retryUncat.getMessage(), retryUncat);
+                    return false;
+                }
+            } catch (Exception e) {
+                logger.error("Failed to bind group '{}' with suffixed CN '{}': {}",
+                        LogUtils.sanitize(smtp), LogUtils.sanitize(suffixedCn), e.getMessage(), e);
+                return false;
+            }
+        }
+
+        logger.error("Exhausted {} suffixed-CN retry attempts for group mail='{}' (original DN='{}').",
+                maxSuffixAttempts, LogUtils.sanitize(smtp), LogUtils.sanitize(targetDn));
+        return false;
     }
 
     private boolean updateExistingGroupContext(

@@ -55,6 +55,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
@@ -885,78 +886,156 @@ public class CMMPDILdapUserService {
         }
 
         try {
-            DirContextOperations existing = findExistingEntry(context, normalizedEmail);
-            if (existing == null) {
-                logger.error("Server reported entry already exists for DN '{}', but lookup by DN/cn/mail returned no match. Server message: {}",
+            // 1. Check if an entry with the SAME mail already exists (mail is the unique key)
+            DirContextOperations existingByMail = findExistingEntryByMail(context, normalizedEmail);
+            if (existingByMail != null) {
+                Attributes attrs = context.getAttributes();
+                for (Attribute attr : Collections.list(attrs.getAll())) {
+                    String name = attr.getID();
+                    if (SKIP_ON_UPDATE.contains(name.toLowerCase(Locale.ROOT))) {
+                        continue;
+                    }
+                    List<?> values = Collections.list(attr.getAll());
+                    existingByMail.setAttributeValues(name, values.isEmpty() ? null : values.toArray());
+                }
+
+                logger.debug("Updating existing LDAP user with matching mail='{}' at DN '{}'",
+                        LogUtils.sanitize(normalizedEmail), LogUtils.sanitize(existingByMail.getDn()));
+                ldapTemplate.modifyAttributes(existingByMail);
+
+                if (!normalizedEmail.isEmpty()) {
+                    cmmpdiLdapCacheService.addUserCache(normalizedEmail);
+                }
+                return true;
+            }
+
+            // 2. No entry with the same mail exists — collision is on CN/DN (e.g., same local-part in another OU/domain).
+            //    Append "_" + 4 random digits to CN and retry binding (up to 3 attempts).
+            String baseCn = context.getStringAttribute(Constants.LdapField.CN);
+            if (StringUtils.isBlank(baseCn)) {
+                logger.error("Server reported entry already exists for DN '{}', but CN is blank and mail lookup returned no match. Server message: {}",
                         LogUtils.sanitize(context.getDn()), LogUtils.sanitize(collisionReason));
                 return false;
             }
 
-            Attributes attrs = context.getAttributes();
-            for (Attribute attr : Collections.list(attrs.getAll())) {
-                String name = attr.getID();
-                if (SKIP_ON_UPDATE.contains(name.toLowerCase(Locale.ROOT))) {
-                    continue;
+            final int maxSuffixAttempts = 3;
+            for (int attempt = 1; attempt <= maxSuffixAttempts; attempt++) {
+                String suffixedCn = baseCn + "_" + String.format("%04d", ThreadLocalRandom.current().nextInt(10000));
+                DirContextAdapter retryContext = rebuildContextWithNewCn(context, suffixedCn);
+                logger.warn("CN collision for mail='{}' at DN='{}' (server message: {}); retrying bind [{}/{}] with suffixed CN '{}' (new DN='{}')",
+                        LogUtils.sanitize(normalizedEmail),
+                        LogUtils.sanitize(context.getDn()),
+                        LogUtils.sanitize(collisionReason),
+                        attempt, maxSuffixAttempts,
+                        LogUtils.sanitize(suffixedCn),
+                        LogUtils.sanitize(retryContext.getDn()));
+                try {
+                    long retryStartMs = System.currentTimeMillis();
+                    ldapTemplate.bind(retryContext);
+                    logger.info("Successfully bound user mail='{}' with suffixed CN '{}' at DN='{}' in {} ms",
+                            LogUtils.sanitize(normalizedEmail),
+                            LogUtils.sanitize(suffixedCn),
+                            LogUtils.sanitize(retryContext.getDn()),
+                            System.currentTimeMillis() - retryStartMs);
+                    if (!normalizedEmail.isEmpty()) {
+                        cmmpdiLdapCacheService.addUserCache(normalizedEmail);
+                    }
+                    return true;
+                } catch (NameAlreadyBoundException retryCollision) {
+                    collisionReason = extractCauseMessage(retryCollision);
+                    logger.debug("Suffixed CN '{}' also collided (attempt {}/{}): {}",
+                            LogUtils.sanitize(suffixedCn), attempt, maxSuffixAttempts, LogUtils.sanitize(collisionReason));
+                } catch (UncategorizedLdapException retryUncat) {
+                    if (isAlreadyExistsError(retryUncat)) {
+                        collisionReason = extractCauseMessage(retryUncat);
+                        logger.debug("Suffixed CN '{}' also collided (attempt {}/{}): {}",
+                                LogUtils.sanitize(suffixedCn), attempt, maxSuffixAttempts, LogUtils.sanitize(collisionReason));
+                    } else {
+                        logger.error("Failed to bind user '{}' with suffixed CN '{}': {}",
+                                LogUtils.sanitize(normalizedEmail), LogUtils.sanitize(suffixedCn), retryUncat.getMessage(), retryUncat);
+                        return false;
+                    }
                 }
-                List<?> values = Collections.list(attr.getAll());
-                existing.setAttributeValues(name, values.isEmpty() ? null : values.toArray());
             }
 
-            logger.debug("Updating existing LDAP user context at DN '{}'", LogUtils.sanitize(existing.getDn()));
-            ldapTemplate.modifyAttributes(existing);
-
-            if (!normalizedEmail.isEmpty()) {
-                cmmpdiLdapCacheService.addUserCache(normalizedEmail);
-            }
-            return true;
+            logger.error("Exhausted {} suffixed-CN retry attempts for mail='{}' (original DN='{}'). Last server message: {}",
+                    maxSuffixAttempts, LogUtils.sanitize(normalizedEmail),
+                    LogUtils.sanitize(context.getDn()), LogUtils.sanitize(collisionReason));
+            return false;
         } catch (Exception e) {
-            logger.error("Failed to update existing user {}: {}", LogUtils.sanitize(context.getDn()), e.getMessage(), e);
+            logger.error("Failed to handle bind collision for user {}: {}", LogUtils.sanitize(context.getDn()), e.getMessage(), e);
             return false;
         }
     }
 
-    private DirContextOperations findExistingEntry(DirContextAdapter context, String normalizedEmail) {
-        try {
-            return ldapTemplate.lookupContext(context.getDn());
-        } catch (NameNotFoundException notFoundAtTargetDn) {
-            // Handle cross-OU collision where server enforces global uniqueness on CN
-            String cn = context.getStringAttribute(Constants.LdapField.CN);
-            if (StringUtils.isNotBlank(cn)) {
-                LdapQuery cnQuery = LdapQueryBuilder.query()
-                        .where(Constants.LdapField.CN).is(cn);
-                List<DirContextOperations> cnMatches = ldapTemplate.search(
-                        cnQuery,
-                        (ContextMapper<DirContextOperations>) ctx -> (DirContextOperations) ctx
-                );
-                logger.debug("findExistingEntry fallback search by cn='{}' returned {} match(es)",
-                        LogUtils.sanitize(cn), cnMatches.size());
-                if (!cnMatches.isEmpty()) {
-                    Name existingDn = cnMatches.get(0).getDn();
-                    logger.warn("User cn='{}' already exists under different DN '{}' (target was '{}'); updating in place.",
-                            LogUtils.sanitize(cn), LogUtils.sanitize(existingDn), LogUtils.sanitize(context.getDn()));
-                    return ldapTemplate.lookupContext(existingDn);
-                }
-            }
-
-            // Secondary fallback: search by mail across the entire target directory
-            if (StringUtils.isNotBlank(normalizedEmail)) {
-                LdapQuery mailQuery = LdapQueryBuilder.query()
-                        .where(Constants.LdapField.MAIL).is(normalizedEmail);
-                List<DirContextOperations> mailMatches = ldapTemplate.search(
-                        mailQuery,
-                        (ContextMapper<DirContextOperations>) ctx -> (DirContextOperations) ctx
-                );
-                logger.debug("findExistingEntry fallback search by mail='{}' returned {} match(es)",
-                        LogUtils.sanitize(normalizedEmail), mailMatches.size());
-                if (!mailMatches.isEmpty()) {
-                    Name existingDn = mailMatches.get(0).getDn();
-                    logger.warn("User mail='{}' already exists under different DN '{}' (target was '{}'); updating in place.",
-                            LogUtils.sanitize(normalizedEmail), LogUtils.sanitize(existingDn), LogUtils.sanitize(context.getDn()));
-                    return ldapTemplate.lookupContext(existingDn);
-                }
-            }
+    /**
+     * Looks up an existing target entry ONLY if it has the same {@code mail} address
+     * (first checking the target DN, then searching across the directory by {@code mail}).
+     */
+    private DirContextOperations findExistingEntryByMail(DirContextAdapter context, String normalizedEmail) {
+        if (StringUtils.isBlank(normalizedEmail)) {
             return null;
         }
+        try {
+            DirContextOperations atTargetDn = ldapTemplate.lookupContext(context.getDn());
+            String existingMail = normalizeEmail(atTargetDn.getStringAttribute(Constants.LdapField.MAIL));
+            if (normalizedEmail.equals(existingMail)) {
+                logger.debug("findExistingEntryByMail: matched same mail='{}' at target DN='{}'",
+                        LogUtils.sanitize(normalizedEmail), LogUtils.sanitize(context.getDn()));
+                return atTargetDn;
+            }
+            logger.debug("findExistingEntryByMail: entry at target DN='{}' has different mail='{}' (expected '{}')",
+                    LogUtils.sanitize(context.getDn()), LogUtils.sanitize(existingMail), LogUtils.sanitize(normalizedEmail));
+        } catch (NameNotFoundException notFoundAtTargetDn) {
+            logger.debug("findExistingEntryByMail: no entry at target DN='{}'; searching by mail='{}'",
+                    LogUtils.sanitize(context.getDn()), LogUtils.sanitize(normalizedEmail));
+        }
+
+        LdapQuery mailQuery = LdapQueryBuilder.query()
+                .where(Constants.LdapField.MAIL).is(normalizedEmail);
+        List<DirContextOperations> mailMatches = ldapTemplate.search(
+                mailQuery,
+                (ContextMapper<DirContextOperations>) ctx -> (DirContextOperations) ctx
+        );
+        logger.debug("findExistingEntryByMail: search by mail='{}' returned {} match(es)",
+                LogUtils.sanitize(normalizedEmail), mailMatches.size());
+        if (!mailMatches.isEmpty()) {
+            Name existingDn = mailMatches.get(0).getDn();
+            logger.warn("User mail='{}' already exists under different DN '{}' (target was '{}'); updating in place.",
+                    LogUtils.sanitize(normalizedEmail), LogUtils.sanitize(existingDn), LogUtils.sanitize(context.getDn()));
+            return ldapTemplate.lookupContext(existingDn);
+        }
+        return null;
+    }
+
+    /**
+     * Creates a copy of {@code original} with the RDN {@code cn} replaced by {@code newCn}
+     * (and updates the {@code cn} and {@code distinguishedName} attributes to match).
+     */
+    private DirContextAdapter rebuildContextWithNewCn(DirContextAdapter original, String newCn) throws NamingException {
+        LdapName origDn = LdapUtils.newLdapName(original.getDn());
+        LdapName parentDn = origDn.size() > 1
+                ? new LdapName(origDn.getRdns().subList(0, origDn.size() - 1))
+                : LdapUtils.emptyLdapName();
+        Name newDn = LdapNameBuilder.newInstance(parentDn).add("cn", newCn).build();
+
+        DirContextAdapter copy = new DirContextAdapter(newDn);
+        copy.setUpdateMode(false);
+        Attributes attrs = original.getAttributes();
+        for (Attribute attr : Collections.list(attrs.getAll())) {
+            String id = attr.getID();
+            if (Constants.LdapField.CN.equalsIgnoreCase(id)
+                    || Constants.LdapField.DISTINGUISHED_NAME.equalsIgnoreCase(id)) {
+                continue;
+            }
+            List<?> values = Collections.list(attr.getAll());
+            if (!values.isEmpty()) {
+                copy.setAttributeValues(id, values.toArray());
+            }
+        }
+        copy.setAttributeValue(Constants.LdapField.CN, newCn);
+        copy.setAttributeValue(Constants.LdapField.DISTINGUISHED_NAME, newDn.toString());
+        return copy;
     }
 
     private String extractCauseMessage(org.springframework.ldap.NamingException ex) {
