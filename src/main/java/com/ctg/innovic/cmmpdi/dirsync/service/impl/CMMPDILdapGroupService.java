@@ -896,27 +896,70 @@ public class CMMPDILdapGroupService {
     // -------------------------------------------------------------------------
 
     /**
-     * Allows tests to adjust the post-create sleep duration (default is 3000 ms).
+     * Allows tests to adjust the post-create sleep duration (default is 1000 ms).
      */
     public void setGroupCreateMemberDelayMs(long groupCreateMemberDelayMs) {
         this.groupCreateMemberDelayMs = Math.max(0L, groupCreateMemberDelayMs);
     }
 
     /**
-     * Waits after binding a new group entry before adding members one by one.
+     * Waits after binding a new group entry and polls {@link LdapTemplate#lookupContext(Name)}
+     * until the newly bound group is visible in ApacheDS / {@code DkPartition} before adding members.
      */
     protected void sleepAfterGroupCreate(Name groupDn) {
-        if (executionDryrun || groupCreateMemberDelayMs <= 0L) {
+        if (executionDryrun) {
             return;
         }
-        logger.debug("Sleeping {} ms after creating group '{}' before adding members one by one",
-                groupCreateMemberDelayMs, LogUtils.sanitize(groupDn));
-        try {
-            Thread.sleep(groupCreateMemberDelayMs);
-        } catch (InterruptedException ie) {
-            Thread.currentThread().interrupt();
-            logger.warn("Interrupted while waiting after creating group '{}'", LogUtils.sanitize(groupDn));
+        if (groupCreateMemberDelayMs > 0L) {
+            logger.debug("Sleeping {} ms after creating group '{}' before readiness check and member adds",
+                    groupCreateMemberDelayMs, LogUtils.sanitize(groupDn));
+            try {
+                Thread.sleep(groupCreateMemberDelayMs);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                logger.warn("Interrupted while waiting after creating group '{}'", LogUtils.sanitize(groupDn));
+                return;
+            }
         }
+        waitUntilGroupReady(groupDn, 4, 2000L);
+    }
+
+    /**
+     * Verifies that {@code groupDn} is readable via {@code lookupContext} (retrying with backoff
+     * when {@code DkPartition} experiences brief write-visibility lag).
+     */
+    public boolean waitUntilGroupReady(Name groupDn, int maxAttempts, long retryDelayMs) {
+        int attempts = Math.max(1, maxAttempts);
+        for (int attempt = 1; attempt <= attempts; attempt++) {
+            try {
+                ldapTemplate.lookupContext(groupDn);
+                logger.debug("Group '{}' confirmed visible in LDAP on readiness check [{}/{}]",
+                        LogUtils.sanitize(groupDn), attempt, attempts);
+                return true;
+            } catch (NameNotFoundException notYetVisible) {
+                if (attempt < attempts) {
+                    logger.debug("Group '{}' not yet visible in LDAP on readiness check [{}/{}]; retrying in {} ms",
+                            LogUtils.sanitize(groupDn), attempt, attempts, retryDelayMs);
+                    if (retryDelayMs > 0L) {
+                        try {
+                            Thread.sleep(retryDelayMs);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            logger.warn("Interrupted during group readiness wait for '{}'", LogUtils.sanitize(groupDn));
+                            return false;
+                        }
+                    }
+                } else {
+                    logger.warn("Group '{}' still not visible in LDAP after {}/{} readiness checks (NO_SUCH_OBJECT)",
+                            LogUtils.sanitize(groupDn), attempt, attempts);
+                }
+            } catch (Exception e) {
+                logger.debug("Group readiness check [{}/{}] for '{}' threw {}: {}",
+                        attempt, attempts, LogUtils.sanitize(groupDn), e.getClass().getSimpleName(), e.getMessage());
+                return false;
+            }
+        }
+        return false;
     }
 
     /**
@@ -995,6 +1038,8 @@ public class CMMPDILdapGroupService {
 
     /**
      * Adds each member DN to the group in its own individual LDAP ADD_ATTRIBUTE call.
+     * Fast-fails immediately if the target group DN returns {@link NameNotFoundException} ({@code NO_SUCH_OBJECT})
+     * so remaining members are not repeatedly sent against a non-visible group.
      */
     private boolean addMembersOneByOne(Name groupDn, Collection<String> memberDns) {
         if (memberDns == null || memberDns.isEmpty()) {
@@ -1039,6 +1084,12 @@ public class CMMPDILdapGroupService {
             } catch (AttributeInUseException alreadyPresent) {
                 logger.debug("Member [{}/{}] '{}' already present on group '{}'; continuing",
                         index, total, LogUtils.sanitize(memberDn), LogUtils.sanitize(groupDn));
+            } catch (NameNotFoundException groupNotFound) {
+                logger.error("Group '{}' not found (NO_SUCH_OBJECT) while adding member [{}/{}] '{}'; aborting remaining {} member(s) for this group: {}",
+                        LogUtils.sanitize(groupDn), index, total, LogUtils.sanitize(memberDn),
+                        total - index, LogUtils.sanitize(groupNotFound.getMessage()));
+                allSucceeded = false;
+                break;
             } catch (Exception e) {
                 logger.error("Failed to add member [{}/{}] '{}' to group '{}': {}",
                         index, total, LogUtils.sanitize(memberDn), LogUtils.sanitize(groupDn), e.getMessage(), e);

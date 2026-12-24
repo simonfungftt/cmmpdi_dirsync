@@ -272,4 +272,68 @@ class FullGroupSyncTests {
                 service.toFullMemberDn("CN=tptngan,OU=User,OU=ITB-DPO,OU=BDO,OU=CMMPDI-BDOs,DC=cmmpdi,DC=hksarg")
         );
     }
+
+    @Test
+    void waitUntilGroupReadyRetriesUntilLookupSucceeds() throws Exception {
+        CMMPDILdapGroupService service = new CMMPDILdapGroupService(
+                false, cmmpdiLdapCacheService, exchangeCacheService, ldapTemplate, cmmpdiLdapQueryService);
+
+        LdapName groupDn = new LdapName("cn=team,ou=Group,ou=ITB-DPO,ou=BDO,ou=CMMPDI-BDOs");
+        org.springframework.ldap.core.DirContextOperations foundCtx =
+                mock(org.springframework.ldap.core.DirContextOperations.class);
+
+        when(ldapTemplate.lookupContext(groupDn))
+                .thenThrow(new org.springframework.ldap.NameNotFoundException("Not yet visible 1"))
+                .thenThrow(new org.springframework.ldap.NameNotFoundException("Not yet visible 2"))
+                .thenReturn(foundCtx);
+
+        assertTrue(service.waitUntilGroupReady(groupDn, 4, 0L));
+        verify(ldapTemplate, times(3)).lookupContext(groupDn);
+    }
+
+    @Test
+    void addMembersFastFailsImmediatelyOnGroupNameNotFoundException() throws Exception {
+        CMMPDILdapGroupService service = new CMMPDILdapGroupService(
+                false, cmmpdiLdapCacheService, exchangeCacheService, ldapTemplate, cmmpdiLdapQueryService) {
+            @Override
+            protected void sleepAfterGroupCreate(javax.naming.Name groupDn) {
+                // no-op for fast unit test
+            }
+        };
+
+        CMMPExchangeLdapGroup exchangeGroup = new CMMPExchangeLdapGroup();
+        exchangeGroup.setMail("team@example.com");
+        exchangeGroup.setDnString("CN=Team,OU=Groups,OU=UATBDOD,OU=CMMPBDOs");
+        exchangeGroup.setMemberDNs(List.of(
+                "CN=alice,OU=Users,OU=UATBDOD,OU=CMMPBDOs",
+                "CN=bob,OU=Users,OU=UATBDOD,OU=CMMPBDOs",
+                "CN=carol,OU=Users,OU=UATBDOD,OU=CMMPBDOs"
+        ));
+
+        com.ctg.innovic.cmmpdi.dirsync.dto.CMMPDILdapUser alice = new com.ctg.innovic.cmmpdi.dirsync.dto.CMMPDILdapUser();
+        alice.setDn(new LdapName("cn=alice,ou=User,ou=UATBDOD,ou=BDO,ou=CMMPDI-BDOs"));
+        com.ctg.innovic.cmmpdi.dirsync.dto.CMMPDILdapUser bob = new com.ctg.innovic.cmmpdi.dirsync.dto.CMMPDILdapUser();
+        bob.setDn(new LdapName("cn=bob,ou=User,ou=UATBDOD,ou=BDO,ou=CMMPDI-BDOs"));
+        com.ctg.innovic.cmmpdi.dirsync.dto.CMMPDILdapUser carol = new com.ctg.innovic.cmmpdi.dirsync.dto.CMMPDILdapUser();
+        carol.setDn(new LdapName("cn=carol,ou=User,ou=UATBDOD,ou=BDO,ou=CMMPDI-BDOs"));
+
+        when(ldapTemplate.lookupContext(any(javax.naming.Name.class)))
+                .thenThrow(new org.springframework.ldap.NameNotFoundException("Not found"));
+        when(ldapTemplate.search(any(org.springframework.ldap.query.LdapQuery.class),
+                any(org.springframework.ldap.core.ContextMapper.class)))
+                .thenReturn(List.of());
+        when(exchangeCacheService.lookupSmtpByCMMPDN("CN=alice,OU=Users,OU=UATBDOD,OU=CMMPBDOs")).thenReturn("alice@example.com");
+        when(exchangeCacheService.lookupSmtpByCMMPDN("CN=bob,OU=Users,OU=UATBDOD,OU=CMMPBDOs")).thenReturn("bob@example.com");
+        when(exchangeCacheService.lookupSmtpByCMMPDN("CN=carol,OU=Users,OU=UATBDOD,OU=CMMPBDOs")).thenReturn("carol@example.com");
+        when(cmmpdiLdapCacheService.getCMMPDIUserDnBySMTP("alice@example.com")).thenReturn(alice);
+        when(cmmpdiLdapCacheService.getCMMPDIUserDnBySMTP("bob@example.com")).thenReturn(bob);
+        when(cmmpdiLdapCacheService.getCMMPDIUserDnBySMTP("carol@example.com")).thenReturn(carol);
+
+        doThrow(new org.springframework.ldap.NameNotFoundException("NO_SUCH_OBJECT"))
+                .when(ldapTemplate).modifyAttributes(any(javax.naming.Name.class), any(javax.naming.directory.ModificationItem[].class));
+
+        assertFalse(service.createCMMPDIGroup(exchangeGroup));
+        // Must fast-fail after the 1st member instead of retrying all 3
+        verify(ldapTemplate, times(1)).modifyAttributes(any(javax.naming.Name.class), any(javax.naming.directory.ModificationItem[].class));
+    }
 }
