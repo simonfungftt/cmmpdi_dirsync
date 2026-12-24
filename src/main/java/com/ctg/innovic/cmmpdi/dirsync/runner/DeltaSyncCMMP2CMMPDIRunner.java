@@ -236,15 +236,17 @@ public class DeltaSyncCMMP2CMMPDIRunner implements ApplicationRunner {
                 }
             }
 
-            // Step 5: Persist new watermark to local file only if live run succeeded without failures
+            // Step 5: Persist new watermark to local file on live runs (even if some individual entries failed)
             if (executionDryrun) {
                 logger.info("[DryRun] Skipping delta sync watermark persistence (would save {})", syncStartTime);
-            } else if (failed == 0) {
-                dataSyncManager.saveLastSyncTime(syncStartTime);
-                logger.debug("Persisted delta sync timestamp {} in {} ms",
-                        syncStartTime, System.currentTimeMillis() - startMs);
             } else {
-                logger.warn("Skipping delta sync watermark update because {} operation(s) failed; will retry on next run.", failed);
+                if (failed > 0) {
+                    logger.warn("Delta sync completed with {} failure(s); still updating watermark to {}.",
+                            failed, syncStartTime);
+                }
+                dataSyncManager.saveLastSyncTime(syncStartTime);
+                logger.debug("Persisted delta sync timestamp {} in {} ms (failed={})",
+                        syncStartTime, System.currentTimeMillis() - startMs, failed);
             }
 
             logger.info("Completed delta directory sync: usersScanned={}, usersCreated={}, usersUpdated={}, groupsScanned={}, groupsCreated={}, groupsUpdated={}, failed={}, elapsedMs={}",

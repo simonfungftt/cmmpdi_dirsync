@@ -854,14 +854,16 @@ public class CMMPDILdapUserService {
             }
             return true;
         } catch (NameAlreadyBoundException e) {
-            logger.debug("Bind collision (NameAlreadyBoundException) for user DN='{}' after {} ms; delegating to handleExistingEntryOnBind",
-                    LogUtils.sanitize(context.getDn()), System.currentTimeMillis() - startMs);
-            return handleExistingEntryOnBind(context, normalizedEmail, skipIfExists);
+            String causeMsg = extractCauseMessage(e);
+            logger.debug("Bind collision (NameAlreadyBoundException) for user DN='{}' after {} ms: {}; delegating to handleExistingEntryOnBind",
+                    LogUtils.sanitize(context.getDn()), System.currentTimeMillis() - startMs, LogUtils.sanitize(causeMsg));
+            return handleExistingEntryOnBind(context, normalizedEmail, skipIfExists, causeMsg);
         } catch (UncategorizedLdapException e) {
             if (isAlreadyExistsError(e)) {
-                logger.debug("Bind collision (already exists) for user DN='{}' after {} ms; delegating to handleExistingEntryOnBind",
-                        LogUtils.sanitize(context.getDn()), System.currentTimeMillis() - startMs);
-                return handleExistingEntryOnBind(context, normalizedEmail, skipIfExists);
+                String causeMsg = extractCauseMessage(e);
+                logger.debug("Bind collision (already exists) for user DN='{}' after {} ms: {}; delegating to handleExistingEntryOnBind",
+                        LogUtils.sanitize(context.getDn()), System.currentTimeMillis() - startMs, LogUtils.sanitize(causeMsg));
+                return handleExistingEntryOnBind(context, normalizedEmail, skipIfExists, causeMsg);
             }
             logger.error("Failed to bind user {} (UncategorizedLdapException): {}",
                     LogUtils.sanitize(context.getDn()), e.getMessage(), e);
@@ -872,7 +874,8 @@ public class CMMPDILdapUserService {
         }
     }
 
-    private boolean handleExistingEntryOnBind(DirContextAdapter context, String normalizedEmail, boolean skipIfExists) {
+    private boolean handleExistingEntryOnBind(
+            DirContextAdapter context, String normalizedEmail, boolean skipIfExists, String collisionReason) {
         if (skipIfExists) {
             logger.info("User {} already exists; skipping update as requested.", LogUtils.sanitize(context.getDn()));
             if (!normalizedEmail.isEmpty()) {
@@ -882,10 +885,10 @@ public class CMMPDILdapUserService {
         }
 
         try {
-            DirContextOperations existing = findExistingEntry(context);
+            DirContextOperations existing = findExistingEntry(context, normalizedEmail);
             if (existing == null) {
-                logger.error("Server reported entry already exists for DN '{}', but lookup returned no match.",
-                        LogUtils.sanitize(context.getDn()));
+                logger.error("Server reported entry already exists for DN '{}', but lookup by DN/cn/mail returned no match. Server message: {}",
+                        LogUtils.sanitize(context.getDn()), LogUtils.sanitize(collisionReason));
                 return false;
             }
 
@@ -912,29 +915,53 @@ public class CMMPDILdapUserService {
         }
     }
 
-    private DirContextOperations findExistingEntry(DirContextAdapter context) {
+    private DirContextOperations findExistingEntry(DirContextAdapter context, String normalizedEmail) {
         try {
             return ldapTemplate.lookupContext(context.getDn());
         } catch (NameNotFoundException notFoundAtTargetDn) {
             // Handle cross-OU collision where server enforces global uniqueness on CN
             String cn = context.getStringAttribute(Constants.LdapField.CN);
-            if (StringUtils.isBlank(cn)) {
-                return null;
+            if (StringUtils.isNotBlank(cn)) {
+                LdapQuery cnQuery = LdapQueryBuilder.query()
+                        .where(Constants.LdapField.CN).is(cn);
+                List<DirContextOperations> cnMatches = ldapTemplate.search(
+                        cnQuery,
+                        (ContextMapper<DirContextOperations>) ctx -> (DirContextOperations) ctx
+                );
+                logger.debug("findExistingEntry fallback search by cn='{}' returned {} match(es)",
+                        LogUtils.sanitize(cn), cnMatches.size());
+                if (!cnMatches.isEmpty()) {
+                    Name existingDn = cnMatches.get(0).getDn();
+                    logger.warn("User cn='{}' already exists under different DN '{}' (target was '{}'); updating in place.",
+                            LogUtils.sanitize(cn), LogUtils.sanitize(existingDn), LogUtils.sanitize(context.getDn()));
+                    return ldapTemplate.lookupContext(existingDn);
+                }
             }
-            LdapQuery query = LdapQueryBuilder.query()
-                    .where(Constants.LdapField.CN).is(cn);
-            List<DirContextOperations> matches = ldapTemplate.search(
-                    query,
-                    (ContextMapper<DirContextOperations>) ctx -> (DirContextOperations) ctx
-            );
-            if (matches.isEmpty()) {
-                return null;
+
+            // Secondary fallback: search by mail across the entire target directory
+            if (StringUtils.isNotBlank(normalizedEmail)) {
+                LdapQuery mailQuery = LdapQueryBuilder.query()
+                        .where(Constants.LdapField.MAIL).is(normalizedEmail);
+                List<DirContextOperations> mailMatches = ldapTemplate.search(
+                        mailQuery,
+                        (ContextMapper<DirContextOperations>) ctx -> (DirContextOperations) ctx
+                );
+                logger.debug("findExistingEntry fallback search by mail='{}' returned {} match(es)",
+                        LogUtils.sanitize(normalizedEmail), mailMatches.size());
+                if (!mailMatches.isEmpty()) {
+                    Name existingDn = mailMatches.get(0).getDn();
+                    logger.warn("User mail='{}' already exists under different DN '{}' (target was '{}'); updating in place.",
+                            LogUtils.sanitize(normalizedEmail), LogUtils.sanitize(existingDn), LogUtils.sanitize(context.getDn()));
+                    return ldapTemplate.lookupContext(existingDn);
+                }
             }
-            Name existingDn = matches.get(0).getDn();
-            logger.warn("User cn='{}' already exists under different DN '{}' (target was '{}'); updating in place.",
-                    LogUtils.sanitize(cn), LogUtils.sanitize(existingDn), LogUtils.sanitize(context.getDn()));
-            return ldapTemplate.lookupContext(existingDn);
+            return null;
         }
+    }
+
+    private String extractCauseMessage(org.springframework.ldap.NamingException ex) {
+        Throwable cause = ex.getMostSpecificCause();
+        return (cause != null && cause.getMessage() != null) ? cause.getMessage() : ex.getMessage();
     }
 
     private boolean isAlreadyExistsError(org.springframework.ldap.NamingException ex) {

@@ -101,7 +101,7 @@ class DeltaSyncTests {
     }
 
     @Test
-    void deltaSkipsWatermarkSaveOnDryRunAndOnFailure() throws Exception {
+    void deltaSkipsWatermarkSaveOnDryRunButPersistsOnLiveFailure() throws Exception {
         PropertiesCmmpSync props = new PropertiesCmmpSync();
         props.getBases().add("OU=UATBDOD,OU=CMMPBDOs");
 
@@ -143,7 +143,7 @@ class DeltaSyncTests {
                 exchangeCacheService
         );
         liveRunner.run(new DefaultApplicationArguments("--delta"));
-        verify(dataSyncManager, never()).saveLastSyncTime(any());
+        verify(dataSyncManager, times(1)).saveLastSyncTime(any(Instant.class));
     }
 
     @Test
