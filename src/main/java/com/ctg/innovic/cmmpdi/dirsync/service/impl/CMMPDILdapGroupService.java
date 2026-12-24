@@ -66,8 +66,8 @@ public class CMMPDILdapGroupService {
     private static final DateTimeFormatter LDAP_TIMESTAMP_FORMAT =
             DateTimeFormatter.ofPattern("yyyyMMddHHmmss.S'Z'").withZone(ZoneOffset.UTC);
 
-    /** Delay after binding a new group object before adding members one by one (3 seconds). */
-    public static final long DEFAULT_GROUP_CREATE_MEMBER_DELAY_MS = 3000L;
+    /** Delay after binding a new group object before adding members one by one (1 second). */
+    public static final long DEFAULT_GROUP_CREATE_MEMBER_DELAY_MS = 1000L;
 
     private enum BindResult {
         CREATED,
